@@ -718,6 +718,58 @@ def _规整通道np(x):
     return x[..., :3]  # RGBA 等：丢弃 alpha
 
 
+def _视频末帧数组(video_path):
+    """从落盘视频取最后一帧 → uint8 RGB ndarray（供「末帧截图」用）。
+
+    超分/三采成片动辄上千帧 4K，从头解到尾会炸内存和 CPU：PyAV 先 seek 到
+    视频末尾附近再解码；seek 失败退回 ffmpeg -sseof；都不行才整段解码兜底。
+    GIF/WEBP 走 PIL 直接跳到最后一帧。
+    """
+    ext = os.path.splitext(str(video_path or ""))[1].lower()
+    if ext in (".gif", ".webp") and HAS_PIL:
+        with Image.open(video_path) as im:
+            im.seek(max(0, getattr(im, "n_frames", 1) - 1))
+            return np.ascontiguousarray(np.array(im.convert("RGB")))
+
+    if HAS_AV:
+        try:
+            import av
+            with av.open(video_path) as container:
+                streams = container.streams.video
+                if not streams:
+                    raise RuntimeError("视频没有视频流")
+                stream = streams[0]
+                duration = container.duration or getattr(stream, "duration", None)
+                if duration and stream.time_base:
+                    try:
+                        # container.seek 的偏移单位是 stream.time_base，不是微秒
+                        target = int(float(duration) / 1_000_000 / float(stream.time_base))
+                        container.seek(target, backward=True, stream=stream)
+                    except Exception as e:
+                        print(f"[Banzhang] 末帧截图 seek 失败，从头部解码: {e}")
+                frame = None
+                for frame in container.decode(video=0):
+                    pass
+                if frame is not None:
+                    return np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+        except Exception as e:
+            print(f"[Banzhang] 末帧截图 PyAV 解码失败，改走 ffmpeg: {e}")
+
+    if _has_ffmpeg() and HAS_PIL:
+        try:
+            import io
+            r = subprocess.run(
+                [_ffmpeg_exe(), "-v", "error", "-sseof", "-0.5", "-i", str(video_path),
+                 "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
+                capture_output=True, timeout=180)
+            if r.returncode == 0 and r.stdout:
+                with Image.open(io.BytesIO(r.stdout)) as im:
+                    return np.ascontiguousarray(np.array(im.convert("RGB")))
+        except Exception as e:
+            print(f"[Banzhang] 末帧截图 ffmpeg 解码失败: {e}")
+    raise RuntimeError("取不到视频末帧（PyAV / ffmpeg 都没解出画面）")
+
+
 def _规整通道(images):
     """[B,H,W,C] IMAGE 张量统一成 3 通道（RGBA 丢 alpha，灰度复制）。非张量原样返回。"""
     try:
@@ -1856,6 +1908,10 @@ class banzhangVideoCombine:
                 "🎵 音频": ("AUDIO",),
                 "📂 自定义保存路径": ("STRING", {"default": "",
                                          "tooltip": "相对 ComfyUI output 的子目录，例如「我的作品/一采」；留空则按一采/二采/三采/超分自动分目录"}),
+                # 必须追加在最后：旧工作流按位置回填 widgets_values，插到中间会整体错位。
+                "🖼️ 同时保存末帧截图": ("BOOLEAN", {"default": False,
+                                          "label_on": "开", "label_off": "关",
+                                          "tooltip": "出片同时保存最后一帧 PNG：与视频同目录、同主文件名（仅后缀换成 .png），PNG 内写入完整工作流 / 参数 / 提示词元数据"}),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -2195,6 +2251,7 @@ class banzhangVideoCombine:
             "stage_dir": stage_dir,
             "custom_path": kwargs.get("📂 自定义保存路径", ""),
             "save_metadata": kwargs.get("💾 保存元数据", True),
+            "保存末帧截图": bool(kwargs.get("🖼️ 同时保存末帧截图", False)),
             "prompt": prompt_data,
             "extra_pnginfo": kwargs.get("extra_pnginfo", None),
             "audio": kwargs.get("🎵 音频"),
@@ -2278,6 +2335,46 @@ class banzhangVideoCombine:
             print("[Banzhang] 当前 ComfyUI 无 VideoFromFile，视频透传退回文件路径")
         return file_path
 
+    def _保存末帧截图(self, ctx, video_path, images=None):
+        """出片结束后存最后一帧 PNG：路径/主文件名与视频完全一致，元数据带工作流。
+
+        命名直接取 video_path 去掉扩展名 —— 视频叫 xxx_N467_0001.mp4，
+        截图就叫同目录的 xxx_N467_0001.png，编号、阶段子目录、前缀都不再猜。
+
+        PNG 元数据：prompt = 完整 API 工作流（模型 / 参数 / 提示词都在里面），
+        workflow = 完整 UI 工作流（节点坐标、分组、画布视角原样保留），
+        拖回 ComfyUI 画布即可还原出片时的排版。截图失败只告警，不把已经
+        成功的视频标红。
+        """
+        if not ctx.get("保存末帧截图") or not video_path or not os.path.isfile(video_path):
+            return
+        if not HAS_PIL:
+            print("[Banzhang] ⚠️ 末帧截图跳过：缺少 Pillow")
+            return
+        try:
+            png_path = os.path.splitext(video_path)[0] + ".png"
+            if images is not None and getattr(images, "shape", None) and images.shape[0] > 0:
+                arr = _帧转u8(images[-1])
+            else:
+                arr = _视频末帧数组(video_path)
+
+            meta = PngInfo()
+            prompt_data = ctx.get("prompt")
+            if prompt_data is not None:
+                # ensure_ascii 保持默认：PNG tEXt 是 latin-1，中文必须转成 \uXXXX
+                meta.add_text("prompt", json.dumps(prompt_data))
+            extra = ctx.get("extra_pnginfo")
+            workflow = extra.get("workflow") if isinstance(extra, dict) else None
+            if workflow is not None:
+                meta.add_text("workflow", json.dumps(workflow))
+            meta.add_text("bz_shot_video", os.path.basename(video_path))
+            meta.add_text("bz_shot_stage", str(ctx.get("stage_dir") or ""))
+
+            Image.fromarray(arr).save(png_path, pnginfo=meta, compress_level=4)
+            print(f"[Banzhang] 📸 末帧截图: {png_path}")
+        except Exception as e:
+            print(f"[Banzhang] ⚠️ 末帧截图失败（视频已正常出片，不受影响）: {e}")
+
     def _出口成品直采(self, ctx):
         """接了「🎬 视频文件」：采用上游成品，只按用户所选格式换壳，不重新编码。"""
         提示 = ""
@@ -2291,6 +2388,8 @@ class banzhangVideoCombine:
         # 透传：图像原样 + 音频原样；视频给刚落盘的成品对象（已换壳、已嵌元数据）
         # —— 给成品而不是上游原件，是因为这一路本来就该代表「本节点产出的片子」
         成品路径 = (ret["ui"].get("painter_output") or [{}])[0].get("src_path", "")
+        # 三采 / 超分这一路没有现成图像张量，从刚落盘的成品里只解最后一帧
+        self._保存末帧截图(ctx, 成品路径)
         ret["result"] = ret["result"] + (ctx.get("images_out") if ctx.get("images_out") is not None else ctx["images"],
                                          self._包视频对象(成品路径), ctx["audio"])
         self._响提示音(ctx["提示音"])
@@ -2330,6 +2429,9 @@ class banzhangVideoCombine:
             self._编码视频回退(ctx)
 
         detail_report = self._出片报告(ctx)
+        # 一采 / 二采 / 修脸这一路现成就有图像张量，直接取最后一张，不再解码视频
+        self._保存末帧截图(ctx, ctx["file_path"],
+                           ctx.get("images_out") if ctx.get("images_out") is not None else ctx["images"])
         self._响提示音(ctx["提示音"])
         _declare = _declare_film_identity(ctx["prompt"], ctx["node_id"])
         return {
