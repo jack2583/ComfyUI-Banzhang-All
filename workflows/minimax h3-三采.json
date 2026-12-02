@@ -1,14 +1,14 @@
 {
   "id": "e0e2082e-ca0f-4bfc-95f3-c0707aafd8d2",
   "revision": 0,
-  "last_node_id": 815,
-  "last_link_id": 1116,
+  "last_node_id": 851,
+  "last_link_id": 1138,
   "nodes": [
     {
       "id": 251,
       "type": "VAELoader",
       "pos": [
-        1593.0595276044328,
+        1440.4145545377362,
         2770.526556353661
       ],
       "size": [
@@ -64,7 +64,7 @@
       "id": 252,
       "type": "VAELoader",
       "pos": [
-        1593.994454563264,
+        1441.3494814965675,
         2657.1467775867577
       ],
       "size": [
@@ -128,7 +128,7 @@
       "id": 253,
       "type": "ModelAttentionBackend",
       "pos": [
-        2718.587733942881,
+        2539.5868947537842,
         2364.5497739223197
       ],
       "size": [
@@ -177,7 +177,7 @@
       "id": 254,
       "type": "MiniMaxH3SigmaShift",
       "pos": [
-        2957.7777868120916,
+        2778.7769476229946,
         2364.5497739223197
       ],
       "size": [
@@ -219,8 +219,7 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            344,
-            1116
+            344
           ]
         }
       ],
@@ -250,7 +249,7 @@
       "id": 256,
       "type": "CLIPLoader",
       "pos": [
-        1592.1246006456015,
+        1439.479627578905,
         2500.5543215611838
       ],
       "size": [
@@ -358,11 +357,11 @@
         }
       },
       "widgets_values": [
-        "{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0,\"segs\":{\"clip_0001\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0},\"clip_0031\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0}},\"cur\":\"clip_0001\",\"shared\":false,\"chain\":{\"name\":\"\",\"clip\":\"clip_0001\"}}",
+        "{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0,\"segs\":{\"clip_0001\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0}},\"cur\":\"clip_0001\",\"shared\":false,\"chain\":{\"name\":\"\",\"clip\":\"clip_0001\"}}",
         ""
       ],
       "widgets_values_named": {
-        "rack_data": "{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0,\"segs\":{\"clip_0001\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0},\"clip_0031\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0}},\"cur\":\"clip_0001\",\"shared\":false,\"chain\":{\"name\":\"\",\"clip\":\"clip_0001\"}}",
+        "rack_data": "{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0,\"segs\":{\"clip_0001\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0}},\"cur\":\"clip_0001\",\"shared\":false,\"chain\":{\"name\":\"\",\"clip\":\"clip_0001\"}}",
         "gmr_ui": ""
       }
     },
@@ -370,7 +369,7 @@
       "id": 258,
       "type": "UNETLoader",
       "pos": [
-        1592.1719813298764,
+        1439.5270082631798,
         2364.5497739223197
       ],
       "size": [
@@ -435,8 +434,8 @@
       "id": 259,
       "type": "Note",
       "pos": [
-        2512.419994120267,
-        3623.3800501947685
+        2587.9217917486512,
+        3614.990961569392
       ],
       "size": [
         357.1299774605559,
@@ -468,8 +467,8 @@
       "id": 260,
       "type": "Note",
       "pos": [
-        2123.528053020122,
-        3623.3800501947685
+        2199.0298506485065,
+        3614.990961569392
       ],
       "size": [
         357.1299774605559,
@@ -501,7 +500,7 @@
       "id": 262,
       "type": "BanZhang_LoRA_VramSafe",
       "pos": [
-        3195.7651740940305,
+        3016.7643349049335,
         2364.5497739223197
       ],
       "size": [
@@ -524,13 +523,15 @@
           "type": "MODEL",
           "links": [
             874,
-            1090
+            1136,
+            1137
           ]
         }
       ],
+      "title": "一采lora",
       "properties": {
         "Node name for S&R": "BanZhang_LoRA_VramSafe",
-        "banzhang_lora_rows": "[{\"on\":true,\"file\":\"MiniMax-H3/4步电影高清化-v15.safetensors\",\"strength\":1,\"note\":\"\"}]",
+        "banzhang_lora_rows": "[{\"on\":true,\"file\":\"MiniMax-H3/4步电影高清化-v16.safetensors\",\"strength\":1,\"note\":\"\"}]",
         "ue_properties": {
           "widget_ue_connectable": {},
           "input_ue_unconnectable": {},
@@ -539,12 +540,12 @@
       },
       "widgets_values": [
         "",
-        "[{\"on\":true,\"file\":\"MiniMax-H3/4步电影高清化-v15.safetensors\",\"strength\":1,\"note\":\"\"}]",
+        "[{\"on\":true,\"file\":\"MiniMax-H3/4步电影高清化-v16.safetensors\",\"strength\":1,\"note\":\"\"}]",
         ""
       ],
       "widgets_values_named": {
         "lora面板": "",
-        "LoRA配置": "[{\"on\":true,\"file\":\"MiniMax-H3/4步电影高清化-v15.safetensors\",\"strength\":1,\"note\":\"\"}]",
+        "LoRA配置": "[{\"on\":true,\"file\":\"MiniMax-H3/4步电影高清化-v16.safetensors\",\"strength\":1,\"note\":\"\"}]",
         "模型强度": ""
       }
     },
@@ -552,7 +553,7 @@
       "id": 264,
       "type": "BanZhang_VRAM_Guard",
       "pos": [
-        2218.0459443764285,
+        2039.0451051873315,
         2364.5497739223197
       ],
       "size": [
@@ -701,8 +702,8 @@
         2486.8260124303315
       ],
       "size": [
-        213.87366940889797,
-        401.0929738218572
+        257.4982313374435,
+        282
       ],
       "flags": {
         "disabled": false
@@ -738,7 +739,7 @@
           "name": "sigmas",
           "shape": 7,
           "type": "SIGMAS",
-          "link": 1068
+          "link": 1135
         },
         {
           "label": "随机种",
@@ -818,18 +819,18 @@
         }
       },
       "widgets_values": [
-        1,
+        3,
         "fixed",
-        6,
+        4,
         1,
         "lcm",
         "beta",
         1
       ],
       "widgets_values_named": {
-        "seed": 1,
+        "seed": 3,
         "control_after_generate": "fixed",
-        "steps": 6,
+        "steps": 4,
         "cfg": 1,
         "sampler_name": "lcm",
         "scheduler": "beta",
@@ -851,7 +852,7 @@
         "disabled": false
       },
       "order": 7,
-      "mode": 2,
+      "mode": 0,
       "inputs": [],
       "outputs": [
         {
@@ -874,10 +875,10 @@
         }
       },
       "widgets_values": [
-        "0.536,0.318,0.000"
+        "0.636,0.318,0.000"
       ],
       "widgets_values_named": {
-        "sigmas": "0.536,0.318,0.000"
+        "sigmas": "0.636,0.318,0.000"
       }
     },
     {
@@ -895,7 +896,7 @@
         "disabled": false
       },
       "order": 32,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "入口",
@@ -940,19 +941,19 @@
         2470.979082806366
       ],
       "size": [
-        210,
-        370
+        218.02180457313443,
+        338.0297623611368
       ],
       "flags": {
         "disabled": false
       },
       "order": 31,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "模型",
           "type": "MODEL",
-          "link": 1116
+          "link": 1136
         },
         {
           "name": "条件",
@@ -1007,26 +1008,20 @@
         }
       },
       "widgets_values": [
-        "MiniMax-H3\\3步电影高清化-v3.safetensors",
-        0.7,
-        1,
+        0,
         "fixed",
         "euler",
         "beta",
         2,
-        0.5,
-        "自动（推荐）"
+        0.5
       ],
       "widgets_values_named": {
-        "lora_file": "MiniMax-H3\\3步电影高清化-v3.safetensors",
-        "lora_strength": 0.7,
-        "随机种子": 1,
+        "随机种子": 0,
         "control_after_generate": "fixed",
         "采样器": "euler",
         "调度器": "beta",
         "步数": 2,
-        "去噪强度": 0.5,
-        "跨段接力": "自动（推荐）"
+        "去噪强度": 0.5
       }
     },
     {
@@ -1044,7 +1039,7 @@
         "disabled": false
       },
       "order": 28,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "🔗 顺序等待",
@@ -1086,14 +1081,14 @@
         "minimax_h3_latent_upscaler_3d_bf16.safetensors",
         1.5,
         "12 GB",
-        90,
+        124,
         22
       ],
       "widgets_values_named": {
         "放大模型": "minimax_h3_latent_upscaler_3d_bf16.safetensors",
         "放大倍数": 1.5,
         "显存预设": "12 GB",
-        "每块帧数": 90,
+        "每块帧数": 124,
         "重叠帧数": 22
       }
     },
@@ -1101,7 +1096,7 @@
       "id": 398,
       "type": "BanZhang_H3MemoryOptimizer",
       "pos": [
-        2472.1485093220094,
+        2293.1476701329125,
         2364.5497739223197
       ],
       "size": [
@@ -1204,7 +1199,7 @@
       "id": 467,
       "type": "banzhangVideoCombine",
       "pos": [
-        5155.1317329992535,
+        5159.7012401059865,
         2495.0899570413058
       ],
       "size": [
@@ -1260,15 +1255,15 @@
       "properties": {
         "Node name for S&R": "banzhangVideoCombine",
         "painter_output_cache": {
-          "filename": "一采_N467_0282.mp4",
+          "filename": "一采_N467_0386.mp4",
           "subfolder": "",
           "type": "output",
           "abs_path": "",
-          "src_path": "K:\\ComfyUI_windows_portable\\ComfyUI\\output\\一采_N467_0282.mp4",
+          "src_path": "K:\\ComfyUI_windows_portable\\ComfyUI\\output\\一采_N467_0386.mp4",
           "fps": 24,
-          "frame_count": 362,
-          "bz_name": "未命名工程 10",
-          "bz_cid": "clip_0001",
+          "frame_count": 379,
+          "bz_name": "未命名工程 6",
+          "bz_cid": "clip_0003",
           "bz_role": "segment",
           "bz_why": "上游 #492 BanZhang_H3VAEDecodeFast 是 VAE 解码",
           "bz_stage": "s1",
@@ -1280,19 +1275,19 @@
             "kind": "video",
             "width": 1024,
             "height": 576,
-            "duration": 15.083333333333334,
+            "duration": 15.791666666666666,
             "fps": 24,
-            "frame_count": 362
+            "frame_count": 379
           }
         },
-        "detail_info_cache": "━━━━━━━━━━━━━━━━━━━━━━\n📂 文件名称 : 一采_N467_0282.mp4\n📏 物理尺寸 : 1024 x 576\n🎞️ 总帧数量 : 362 帧\n⏱️ 播放时长 : 15.1 秒\n📉 视频帧率 : 24 FPS\n💾 文件体积 : 7.01 MB\n📼 编码格式 : MP4\n⚙️ 编码档位 : GPU 高画质\n━━━━━━━━━━━━━━━━━━━━━━\n✅ 输出路径 : K:\\ComfyUI_windows_portable\\ComfyUI\\output\\一采_N467_0282.mp4\n🎵 音频(源 15.1s)短于画面 15.1s，已补静音 267 采样\n━━━━━━━━━━━━━━━━━━━━━━",
+        "detail_info_cache": "━━━━━━━━━━━━━━━━━━━━━━\n📂 文件名称 : 一采_N467_0386.mp4\n📏 物理尺寸 : 1024 x 576\n🎞️ 总帧数量 : 379 帧\n⏱️ 播放时长 : 15.8 秒\n📉 视频帧率 : 24 FPS\n💾 文件体积 : 15.34 MB\n📼 编码格式 : MP4\n⚙️ 编码档位 : GPU 高画质\n━━━━━━━━━━━━━━━━━━━━━━\n✅ 输出路径 : K:\\ComfyUI_windows_portable\\ComfyUI\\output\\一采_N467_0386.mp4\n🎵 音频(源 15.8s)已按画面 15.8s 截断尾部\n━━━━━━━━━━━━━━━━━━━━━━",
         "bz_info_fields": 11,
         "bz_info_has_path": true,
-        "bz_et_cumulative_time": "3分36秒",
+        "bz_et_cumulative_time": "4分14秒",
         "bz_video_only": true,
         "bz_node_w": 526,
         "bz_painter_fps": 24,
-        "bz_painter_frames": 362
+        "bz_painter_frames": 379
       },
       "widgets_values": [
         24,
@@ -1330,7 +1325,7 @@
         "disabled": false
       },
       "order": 35,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "🖼️ 图像",
@@ -1374,38 +1369,38 @@
         "Node name for S&R": "banzhangVideoCombine",
         "bz_node_w": 516,
         "painter_output_cache": {
-          "filename": "二采_N468_0063.mp4",
+          "filename": "二采_N468_0108.mp4",
           "subfolder": "",
           "type": "output",
           "abs_path": "",
-          "src_path": "K:\\ComfyUI_windows_portable\\ComfyUI\\output\\二采_N468_0063.mp4",
+          "src_path": "K:\\ComfyUI_windows_portable\\ComfyUI\\output\\二采_N468_0108.mp4",
           "fps": 24,
-          "frame_count": 362,
-          "bz_name": "未命名工程 10",
-          "bz_cid": "clip_0001",
-          "bz_role": "segment",
-          "bz_why": "上游 #491 BanZhang_H3VAEDecodeFast 是 VAE 解码",
-          "bz_stage": "s2",
-          "bz_stage_why": "解码 #491 的 latent 上游终极放大个数判定 → s2",
+          "frame_count": 243,
+          "bz_name": "未命名工程 4",
+          "bz_cid": "clip_0003",
+          "bz_role": "whole",
+          "bz_why": "整片潜空间加工结果，不归入单段时间轴",
+          "bz_stage": "",
+          "bz_stage_why": "整片不占用单段阶段档",
           "bz_arch": "",
           "bz_arch_on": false,
           "bz_arch_why": "存档节点已并入 VAE 快速解码，改按阶段认片",
           "metadata": {
             "kind": "video",
-            "width": 1536,
-            "height": 864,
-            "duration": 15.083333333333334,
+            "width": 1344,
+            "height": 768,
+            "duration": 10.125,
             "fps": 24,
-            "frame_count": 362
+            "frame_count": 243
           }
         },
-        "detail_info_cache": "━━━━━━━━━━━━━━━━━━━━━━\n📂 文件名称 : 二采_N468_0063.mp4\n📏 物理尺寸 : 1536 x 864\n🎞️ 总帧数量 : 362 帧\n⏱️ 播放时长 : 15.1 秒\n📉 视频帧率 : 24 FPS\n💾 文件体积 : 16.71 MB\n📼 编码格式 : MP4\n⚙️ 编码档位 : GPU 高画质\n━━━━━━━━━━━━━━━━━━━━━━\n✅ 输出路径 : K:\\ComfyUI_windows_portable\\ComfyUI\\output\\二采_N468_0063.mp4\n🎵 音频(源 15.1s)短于画面 15.1s，已补静音 267 采样\n━━━━━━━━━━━━━━━━━━━━━━",
-        "bz_info_fields": 11,
+        "detail_info_cache": "━━━━━━━━━━━━━━━━━━━━━━\n📂 文件名称 : 二采_N468_0108.mp4\n📏 物理尺寸 : 1344 x 768\n🎞️ 总帧数量 : 243 帧\n⏱️ 播放时长 : 10.1 秒\n📉 视频帧率 : 24 FPS\n💾 文件体积 : 11.96 MB\n📼 编码格式 : MP4\n⚙️ 编码档位 : GPU 高画质\n━━━━━━━━━━━━━━━━━━━━━━\n✅ 输出路径 : K:\\ComfyUI_windows_portable\\ComfyUI\\output\\二采_N468_0108.mp4\n━━━━━━━━━━━━━━━━━━━━━━",
+        "bz_info_fields": 10,
         "bz_info_has_path": true,
-        "bz_et_cumulative_time": "9分9秒",
+        "bz_et_cumulative_time": "3分59秒",
         "bz_video_only": true,
         "bz_painter_fps": 24,
-        "bz_painter_frames": 362
+        "bz_painter_frames": 243
       },
       "widgets_values": [
         24,
@@ -1444,7 +1439,7 @@
         "disabled": false
       },
       "order": 33,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "label": "Latent",
@@ -1495,7 +1490,7 @@
         "disabled": false
       },
       "order": 34,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "vae",
@@ -1533,7 +1528,7 @@
       "id": 492,
       "type": "BanZhang_H3VAEDecodeFast",
       "pos": [
-        4904.1885469419685,
+        4933.307697542447,
         2495.0899570413058
       ],
       "size": [
@@ -1663,11 +1658,11 @@
         "Node name for S&R": "CSGlideDeskCS"
       },
       "widgets_values": [
-        "{\"chain\":{\"name\":\"未命名工程 10\",\"clip\":\"clip_0001\",\"shot\":\"ppcww0o\"},\"global\":\"\",\"segs\":{\"clip_0001\":\"<<<视频提示词>>>\\n【全局视听与母带规格】\\n日本都市爱情剧，写实电影摄影，清淡的雾蓝灰、乳白与微暖琥珀色，低饱和柔和反差，通透暗部，窗边逆光形成细腻的发丝轮廓光，亮部呈现自然的光学柔焦与渐进辉光。眼神与肌肤纹理清晰，背景具有湿润朦胧的空气感与细微胶片颗粒。大量浅色负空间，人物偏置于画面边缘，生活流表演与自然常速。\\n\\n将 @图片1 定义为 傍晚公寓窗边的情侣争执场景、双人构图及光影参考。\\n\\n【角色与视觉锚定】\\n女友 = @图片1 双人中偏左的女性。\\n男友 = @图片1 画面右侧的男性。\\n女友 (S1)：年轻女声，清柔略带气息，压抑委屈时尾音轻颤，自然生活化中文口语。\\n男友 (S2)：年轻男声，低沉温和，急于解释时语速略快，自然生活化中文口语。\\n\\n【全局特效设计】\\n摄影沿双人关系轴线同侧取景，以虚化肩背、半透明窗纱和纵深移焦形成柔和层次。窗户冷色漫射光与室内局部暖光保持自然空间关系，光晕集中在明亮窗缘和发丝轮廓，焦内五官细腻清楚。\\n\\n【全局声音设计】\\n音效：室内轻微空气流动声，远处模糊的城市车流，近距离呼吸与细微衣料摩擦。\\n背景音乐：原生原创日剧抒情氛围配乐，稀疏的弱音毡槌钢琴，低音单音与轻薄弦乐长音，缓慢自由的呼吸式乐句，短小下行旋律与开放式和声，保持贴近生活的低音量声场，以同期对白为听觉中心。\\n\\n【连续视听事件时间轴】\\n0—3.5秒\\n沿用参考图的双人侧面中远景，左侧大片透亮窗纱占据画面，摄影轻微向右横移并推近。男友从画面右缘向女友摊开手掌，压低声音解释。女友抱着双臂望向窗外，听到句尾时缓缓侧过脸。钢琴落下两个轻柔的音符。\\n男友 (S2) :<d>我不是故意不回你。</d>\\n\\n3.5—6.5秒\\n从男友虚化肩背旁观察女友的侧面近景，女友的眼睛位于画面左侧，右方保留大片浅色虚焦空间与男友肩部轮廓。女友抬眼直视男友，眉间轻微收紧，语气平静却带着质问。男友在前景吸气，身体略微前倾，准备接话，呼吸声跨过切点。\\n女友 (S1) :<d>你每次都这么说。</d>\\n\\n6.5—10秒\\n斜侧双人紧中景，男友清晰的侧脸位于右侧，女友的侧脸处于左侧近端。男友急促地开口，女友抢在句尾抬高声音，男友嘴唇随即合拢，手掌垂下。焦点沿两人之间的纵深移向女友湿润的双眼。女友声音发颤，最后几个字明显加重，随即松开双臂，转身朝窗边迈步。弦乐长音收细，钢琴在质问声中退去。\\n男友 (S2) :<d>我真的很忙……</d>\\n女友 (S1) :<d>那你在乎过我吗？</d>\\n\\n10—11.5秒\\n低机位取窗边无人区域的纱帘下摆与浅色地板，窗外蓝灰色柔光映在纱帘上，女友经过画外时衣袖轻擦纱帘边缘，薄纱向左轻摆。画外脚步由近向远，音乐短暂静默，城市底噪和衣料声延续至下一画面。\\n\\n11.5—15秒\\n回到偏置的双人侧后方中远景，女友站在更靠近窗户的位置，侧背朝向男友，男友留在右后方。摄影轻轻后撤，让大片冷白窗光与两人之间的空间逐渐展开。男友望向女友的侧影，低声道歉。女友垂眼抿唇，缓缓吐出一口气，侧脸边缘映出淡淡的暖色轮廓光。钢琴以一个轻弱的未解决和声音符重新进入，余响与室内环境声延续至结束。\\n男友 (S2) :<d>对不起。</d>\\n<<<视频提示词_END>>>\\n\",\"clip_0031\":\"\",\"clip_0032\":\"\"},\"alias\":false,\"presets\":[\"镜头缓慢推进，主体保持在画面中央\",\"手持感轻微晃动，环境光偏冷\",\"固定机位，人物从画面左侧入画\"],\"rewrite_system\":\"\",\"rewrite_model\":\"\"}",
+        "{\"chain\":{\"name\":\"未命名工程 14\",\"clip\":\"clip_0001\",\"shot\":\"k1hseqk\"},\"global\":\"\",\"segs\":{\"__new__k1hseqk\":\"\"},\"alias\":false,\"presets\":[\"镜头缓慢推进，主体保持在画面中央\",\"手持感轻微晃动，环境光偏冷\",\"固定机位，人物从画面左侧入画\"],\"rewrite_system\":\"\",\"rewrite_model\":\"\"}",
         ""
       ],
       "widgets_values_named": {
-        "desk_data": "{\"chain\":{\"name\":\"未命名工程 10\",\"clip\":\"clip_0001\",\"shot\":\"ppcww0o\"},\"global\":\"\",\"segs\":{\"clip_0001\":\"<<<视频提示词>>>\\n【全局视听与母带规格】\\n日本都市爱情剧，写实电影摄影，清淡的雾蓝灰、乳白与微暖琥珀色，低饱和柔和反差，通透暗部，窗边逆光形成细腻的发丝轮廓光，亮部呈现自然的光学柔焦与渐进辉光。眼神与肌肤纹理清晰，背景具有湿润朦胧的空气感与细微胶片颗粒。大量浅色负空间，人物偏置于画面边缘，生活流表演与自然常速。\\n\\n将 @图片1 定义为 傍晚公寓窗边的情侣争执场景、双人构图及光影参考。\\n\\n【角色与视觉锚定】\\n女友 = @图片1 双人中偏左的女性。\\n男友 = @图片1 画面右侧的男性。\\n女友 (S1)：年轻女声，清柔略带气息，压抑委屈时尾音轻颤，自然生活化中文口语。\\n男友 (S2)：年轻男声，低沉温和，急于解释时语速略快，自然生活化中文口语。\\n\\n【全局特效设计】\\n摄影沿双人关系轴线同侧取景，以虚化肩背、半透明窗纱和纵深移焦形成柔和层次。窗户冷色漫射光与室内局部暖光保持自然空间关系，光晕集中在明亮窗缘和发丝轮廓，焦内五官细腻清楚。\\n\\n【全局声音设计】\\n音效：室内轻微空气流动声，远处模糊的城市车流，近距离呼吸与细微衣料摩擦。\\n背景音乐：原生原创日剧抒情氛围配乐，稀疏的弱音毡槌钢琴，低音单音与轻薄弦乐长音，缓慢自由的呼吸式乐句，短小下行旋律与开放式和声，保持贴近生活的低音量声场，以同期对白为听觉中心。\\n\\n【连续视听事件时间轴】\\n0—3.5秒\\n沿用参考图的双人侧面中远景，左侧大片透亮窗纱占据画面，摄影轻微向右横移并推近。男友从画面右缘向女友摊开手掌，压低声音解释。女友抱着双臂望向窗外，听到句尾时缓缓侧过脸。钢琴落下两个轻柔的音符。\\n男友 (S2) :<d>我不是故意不回你。</d>\\n\\n3.5—6.5秒\\n从男友虚化肩背旁观察女友的侧面近景，女友的眼睛位于画面左侧，右方保留大片浅色虚焦空间与男友肩部轮廓。女友抬眼直视男友，眉间轻微收紧，语气平静却带着质问。男友在前景吸气，身体略微前倾，准备接话，呼吸声跨过切点。\\n女友 (S1) :<d>你每次都这么说。</d>\\n\\n6.5—10秒\\n斜侧双人紧中景，男友清晰的侧脸位于右侧，女友的侧脸处于左侧近端。男友急促地开口，女友抢在句尾抬高声音，男友嘴唇随即合拢，手掌垂下。焦点沿两人之间的纵深移向女友湿润的双眼。女友声音发颤，最后几个字明显加重，随即松开双臂，转身朝窗边迈步。弦乐长音收细，钢琴在质问声中退去。\\n男友 (S2) :<d>我真的很忙……</d>\\n女友 (S1) :<d>那你在乎过我吗？</d>\\n\\n10—11.5秒\\n低机位取窗边无人区域的纱帘下摆与浅色地板，窗外蓝灰色柔光映在纱帘上，女友经过画外时衣袖轻擦纱帘边缘，薄纱向左轻摆。画外脚步由近向远，音乐短暂静默，城市底噪和衣料声延续至下一画面。\\n\\n11.5—15秒\\n回到偏置的双人侧后方中远景，女友站在更靠近窗户的位置，侧背朝向男友，男友留在右后方。摄影轻轻后撤，让大片冷白窗光与两人之间的空间逐渐展开。男友望向女友的侧影，低声道歉。女友垂眼抿唇，缓缓吐出一口气，侧脸边缘映出淡淡的暖色轮廓光。钢琴以一个轻弱的未解决和声音符重新进入，余响与室内环境声延续至结束。\\n男友 (S2) :<d>对不起。</d>\\n<<<视频提示词_END>>>\\n\",\"clip_0031\":\"\",\"clip_0032\":\"\"},\"alias\":false,\"presets\":[\"镜头缓慢推进，主体保持在画面中央\",\"手持感轻微晃动，环境光偏冷\",\"固定机位，人物从画面左侧入画\"],\"rewrite_system\":\"\",\"rewrite_model\":\"\"}",
+        "desk_data": "{\"chain\":{\"name\":\"未命名工程 14\",\"clip\":\"clip_0001\",\"shot\":\"k1hseqk\"},\"global\":\"\",\"segs\":{\"__new__k1hseqk\":\"\"},\"alias\":false,\"presets\":[\"镜头缓慢推进，主体保持在画面中央\",\"手持感轻微晃动，环境光偏冷\",\"固定机位，人物从画面左侧入画\"],\"rewrite_system\":\"\",\"rewrite_model\":\"\"}",
         "desk_ui": ""
       }
     },
@@ -1686,7 +1681,7 @@
         "disabled": false
       },
       "order": 39,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "🖼️ 图像",
@@ -1963,21 +1958,21 @@
       "properties": {
         "Node name for S&R": "CSGlideCastCS",
         "gcast_project": {
-          "name": "未命名工程 10",
+          "name": "未命名工程 14",
           "shots": [
             {
-              "id": "ppcww0o",
+              "id": "k1hseqk",
               "name": "",
               "state": {
                 "mode": "ref2va",
                 "width": 576,
                 "height": 320,
                 "ratio": "16:9",
-                "length": 362,
+                "length": 243,
                 "pin_head": 0,
                 "pin_tail": 0,
                 "ref_image_size": "match",
-                "ref_video_size": 768,
+                "ref_video_size": "768",
                 "ref_video_fps": 24,
                 "ref_scale_hd": 1,
                 "pace": 2.5,
@@ -2012,126 +2007,49 @@
                 },
                 "push_whole": false,
                 "chain": {
-                  "name": "未命名工程 10",
-                  "clip": "clip_0001",
-                  "shot": "ppcww0o"
+                  "name": "",
+                  "clip": "",
+                  "shot": "k1hseqk"
                 },
-                "run_result": null,
-                "stage_flow": {
-                  "stages": [
-                    {
-                      "kind": "latent",
-                      "enabled": true,
-                      "members": [
-                        "276",
-                        "277",
-                        "467",
-                        "492"
-                      ],
-                      "archive": false
-                    },
-                    {
-                      "kind": "latent",
-                      "enabled": false,
-                      "members": [
-                        "701",
-                        "702",
-                        "705"
-                      ],
-                      "archive": false
-                    },
-                    {
-                      "kind": "latent",
-                      "enabled": false,
-                      "members": [
-                        "282",
-                        "341",
-                        "391",
-                        "393",
-                        "468",
-                        "469",
-                        "491"
-                      ],
-                      "archive": false
-                    },
-                    {
-                      "kind": "video",
-                      "enabled": false,
-                      "members": [
-                        "558",
-                        "636",
-                        "637"
-                      ],
-                      "archive": false
-                    },
-                    {
-                      "kind": "video",
-                      "enabled": false,
-                      "members": [
-                        "805",
-                        "806",
-                        "807"
-                      ],
-                      "archive": false
-                    }
-                  ]
-                }
-              },
-              "rack": {
-                "slots": {
-                  "images": [],
-                  "videos": [],
-                  "audios": []
-                },
-                "fps": 0,
-                "audio_out": 0
-              },
-              "off": false
+                "run_result": null
+              }
             }
           ],
           "idx": 0,
-          "gen": 232,
-          "transitions": {}
+          "gen": 272
         },
         "gcast_h": 1279,
         "gcast_run_mode": "all",
         "gcast_s3_mode": "video",
         "bzStageFlow": {
-          "sel": 4,
+          "sel": 9,
           "toggles": {
             "1": true,
             "2": true,
-            "4": false,
+            "4": true,
             "7": false,
-            "8": false,
+            "8": true,
             "9": false,
             "10": false
           }
         },
         "bzMuteOrig": {
-          "282": 0,
-          "341": 0,
-          "391": 0,
-          "393": 0,
-          "468": 0,
-          "469": 0,
-          "491": 0,
-          "558": 0,
-          "636": 0,
-          "637": 0,
           "701": 0,
           "702": 0,
-          "705": 0
+          "705": 0,
+          "805": 0,
+          "806": 0,
+          "807": 0
         },
         "bzsHiddenRows": 5,
         "gcast_staged_vram": false
       },
       "widgets_values": [
-        "{\"mode\":\"ref2va\",\"width\":576,\"height\":320,\"ratio\":\"16:9\",\"length\":362,\"pin_head\":0,\"pin_tail\":0,\"ref_image_size\":\"match\",\"ref_video_size\":768,\"ref_video_fps\":24,\"ref_scale_hd\":1,\"pace\":2.5,\"prompt\":\"\",\"slots\":{\"first\":{},\"last\":{},\"images\":[{},{},{},{},{},{},{},{},{}],\"videos\":[{},{},{}],\"audios\":[{},{},{}]},\"cont\":{\"mode\":\"latent\"},\"push_whole\":false,\"chain\":{\"name\":\"未命名工程 10\",\"clip\":\"\",\"shot\":\"ppcww0o\"},\"run_result\":null,\"stage_flow\":{\"stages\":[{\"kind\":\"latent\",\"enabled\":true,\"members\":[\"276\",\"277\",\"467\",\"492\"],\"archive\":false},{\"kind\":\"latent\",\"enabled\":false,\"members\":[\"701\",\"702\",\"705\"],\"archive\":false},{\"kind\":\"latent\",\"enabled\":false,\"members\":[\"282\",\"341\",\"391\",\"393\",\"468\",\"469\",\"491\"],\"archive\":false},{\"kind\":\"video\",\"enabled\":false,\"members\":[\"558\",\"636\",\"637\"],\"archive\":false},{\"kind\":\"video\",\"enabled\":false,\"members\":[\"805\",\"806\",\"807\"],\"archive\":false}]}}",
+        "{\"mode\":\"ref2va\",\"width\":576,\"height\":320,\"ratio\":\"16:9\",\"length\":243,\"pin_head\":0,\"pin_tail\":0,\"ref_image_size\":\"match\",\"ref_video_size\":768,\"ref_video_fps\":24,\"ref_scale_hd\":1,\"pace\":2.5,\"prompt\":\"\",\"slots\":{\"first\":{},\"last\":{},\"images\":[{},{},{},{},{},{},{},{},{}],\"videos\":[{},{},{}],\"audios\":[{},{},{}]},\"cont\":{\"mode\":\"latent\"},\"push_whole\":false,\"chain\":{\"name\":\"未命名工程 14\",\"clip\":\"\",\"shot\":\"k1hseqk\"},\"run_result\":null,\"stage_flow\":{\"stages\":[{\"id\":2,\"kind\":\"latent\",\"enabled\":true,\"slot\":\"s1\",\"from\":[],\"members\":[\"276\",\"277\",\"467\",\"492\"],\"archive\":false},{\"id\":9,\"kind\":\"latent\",\"enabled\":false,\"slot\":\"s2\",\"from\":[2],\"members\":[\"701\",\"702\",\"705\"],\"archive\":false},{\"id\":4,\"kind\":\"latent\",\"enabled\":true,\"slot\":\"s3\",\"from\":[9],\"members\":[\"282\",\"341\",\"391\",\"393\",\"468\",\"469\",\"491\"],\"archive\":false},{\"id\":8,\"kind\":\"video\",\"enabled\":true,\"slot\":\"s4\",\"from\":[4],\"members\":[\"558\",\"636\",\"637\"],\"archive\":true},{\"id\":10,\"kind\":\"video\",\"enabled\":false,\"slot\":\"s4\",\"from\":[4],\"members\":[\"805\",\"806\",\"807\"],\"archive\":false}]}}",
         ""
       ],
       "widgets_values_named": {
-        "h3_data": "{\"mode\":\"ref2va\",\"width\":576,\"height\":320,\"ratio\":\"16:9\",\"length\":362,\"pin_head\":0,\"pin_tail\":0,\"ref_image_size\":\"match\",\"ref_video_size\":768,\"ref_video_fps\":24,\"ref_scale_hd\":1,\"pace\":2.5,\"prompt\":\"\",\"slots\":{\"first\":{},\"last\":{},\"images\":[{},{},{},{},{},{},{},{},{}],\"videos\":[{},{},{}],\"audios\":[{},{},{}]},\"cont\":{\"mode\":\"latent\"},\"push_whole\":false,\"chain\":{\"name\":\"未命名工程 10\",\"clip\":\"\",\"shot\":\"ppcww0o\"},\"run_result\":null,\"stage_flow\":{\"stages\":[{\"kind\":\"latent\",\"enabled\":true,\"members\":[\"276\",\"277\",\"467\",\"492\"],\"archive\":false},{\"kind\":\"latent\",\"enabled\":false,\"members\":[\"701\",\"702\",\"705\"],\"archive\":false},{\"kind\":\"latent\",\"enabled\":false,\"members\":[\"282\",\"341\",\"391\",\"393\",\"468\",\"469\",\"491\"],\"archive\":false},{\"kind\":\"video\",\"enabled\":false,\"members\":[\"558\",\"636\",\"637\"],\"archive\":false},{\"kind\":\"video\",\"enabled\":false,\"members\":[\"805\",\"806\",\"807\"],\"archive\":false}]}}",
+        "h3_data": "{\"mode\":\"ref2va\",\"width\":576,\"height\":320,\"ratio\":\"16:9\",\"length\":243,\"pin_head\":0,\"pin_tail\":0,\"ref_image_size\":\"match\",\"ref_video_size\":768,\"ref_video_fps\":24,\"ref_scale_hd\":1,\"pace\":2.5,\"prompt\":\"\",\"slots\":{\"first\":{},\"last\":{},\"images\":[{},{},{},{},{},{},{},{},{}],\"videos\":[{},{},{}],\"audios\":[{},{},{}]},\"cont\":{\"mode\":\"latent\"},\"push_whole\":false,\"chain\":{\"name\":\"未命名工程 14\",\"clip\":\"\",\"shot\":\"k1hseqk\"},\"run_result\":null,\"stage_flow\":{\"stages\":[{\"id\":2,\"kind\":\"latent\",\"enabled\":true,\"slot\":\"s1\",\"from\":[],\"members\":[\"276\",\"277\",\"467\",\"492\"],\"archive\":false},{\"id\":9,\"kind\":\"latent\",\"enabled\":false,\"slot\":\"s2\",\"from\":[2],\"members\":[\"701\",\"702\",\"705\"],\"archive\":false},{\"id\":4,\"kind\":\"latent\",\"enabled\":true,\"slot\":\"s3\",\"from\":[9],\"members\":[\"282\",\"341\",\"391\",\"393\",\"468\",\"469\",\"491\"],\"archive\":false},{\"id\":8,\"kind\":\"video\",\"enabled\":true,\"slot\":\"s4\",\"from\":[4],\"members\":[\"558\",\"636\",\"637\"],\"archive\":true},{\"id\":10,\"kind\":\"video\",\"enabled\":false,\"slot\":\"s4\",\"from\":[4],\"members\":[\"805\",\"806\",\"807\"],\"archive\":false}]}}",
         "h3_ui": ""
       }
     },
@@ -2168,7 +2086,7 @@
       "id": 614,
       "type": "BanZhang_H3_Dial",
       "pos": [
-        3636.415196897533,
+        3457.414357708436,
         2364.5497739223197
       ],
       "size": [
@@ -2210,45 +2128,6 @@
       }
     },
     {
-      "id": 629,
-      "type": "ManualSigmas",
-      "pos": [
-        4363.368516978321,
-        2905.2304766916054
-      ],
-      "size": [
-        242.6402198470123,
-        68.09466698993492
-      ],
-      "flags": {
-        "disabled": false
-      },
-      "order": 10,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "SIGMAS",
-          "type": "SIGMAS",
-          "links": [
-            1068
-          ]
-        }
-      ],
-      "title": "4步",
-      "properties": {
-        "cnr_id": "comfy-core",
-        "ver": "0.42.0",
-        "Node name for S&R": "ManualSigmas"
-      },
-      "widgets_values": [
-        "1.000, 0.890, 0.699, 0.392, 0.0"
-      ],
-      "widgets_values_named": {
-        "sigmas": "1.000, 0.890, 0.699, 0.392, 0.0"
-      }
-    },
-    {
       "id": 636,
       "type": "BanZhangRelayVSRLoader",
       "pos": [
@@ -2260,8 +2139,8 @@
         109.4439431461351
       ],
       "flags": {},
-      "order": 11,
-      "mode": 2,
+      "order": 10,
+      "mode": 0,
       "inputs": [],
       "outputs": [
         {
@@ -2299,7 +2178,7 @@
       ],
       "flags": {},
       "order": 37,
-      "mode": 2,
+      "mode": 0,
       "inputs": [
         {
           "name": "模型",
@@ -2474,7 +2353,7 @@
         98
       ],
       "flags": {},
-      "order": 12,
+      "order": 11,
       "mode": 2,
       "inputs": [
         {
@@ -2532,7 +2411,7 @@
       ],
       "size": [
         508,
-        536
+        526
       ],
       "flags": {},
       "order": 27,
@@ -2548,7 +2427,7 @@
           "label": "H3模型",
           "name": "model",
           "type": "MODEL",
-          "link": 1090
+          "link": 1137
         },
         {
           "label": "正条件",
@@ -2751,7 +2630,7 @@
       },
       "widgets_values": [
         2,
-        "半精度(快,推荐)",
+        "单精度(画质稳)",
         "开",
         "RIFE｜快·省显存（默认）",
         "v4.26｜最新·画质最佳（推荐）",
@@ -2759,7 +2638,7 @@
       ],
       "widgets_values_named": {
         "插帧倍数": 2,
-        "计算精度": "半精度(快,推荐)",
+        "计算精度": "单精度(画质稳)",
         "保留原音": "开",
         "插帧引擎": "RIFE｜快·省显存（默认）",
         "RIFE模型版本": "v4.26｜最新·画质最佳（推荐）",
@@ -2816,9 +2695,9 @@
         2,
         1920,
         1080,
-        "常规放大·极致",
+        "智能自动(推荐)",
         1,
-        "8位",
+        "10位(更精细)",
         24,
         "开",
         "开"
@@ -2828,9 +2707,9 @@
         "放大倍数": 2,
         "输出宽度": 1920,
         "输出高度": 1080,
-        "处理档位": "常规放大·极致",
+        "处理档位": "智能自动(推荐)",
         "强度": 1,
-        "像素精度": "8位",
+        "像素精度": "10位(更精细)",
         "序列源帧率": 24,
         "封装视频": "开",
         "保留原音": "开"
@@ -2899,38 +2778,38 @@
         "Node name for S&R": "banzhangVideoCombine",
         "bz_node_w": 481,
         "painter_output_cache": {
-          "filename": "超分_N458_0044.mp4",
+          "filename": "超分_N807_0009.mp4",
           "subfolder": "",
           "type": "output",
           "abs_path": "",
-          "src_path": "K:\\ComfyUI_windows_portable\\ComfyUI\\output\\超分_N458_0044.mp4",
+          "src_path": "K:\\ComfyUI_windows_portable\\ComfyUI\\output\\超分_N807_0009.mp4",
           "fps": 48,
-          "frame_count": 825,
-          "bz_name": "",
-          "bz_cid": "",
-          "bz_role": "none",
-          "bz_why": "导演台 h3_data 里没有片名或段 id",
-          "bz_stage": "",
-          "bz_stage_why": "不是分段片，不判阶段",
+          "frame_count": 723,
+          "bz_name": "动漫",
+          "bz_cid": "clip_0001",
+          "bz_role": "segment",
+          "bz_why": "阶段拓扑选中的视频分支",
+          "bz_stage": "s3",
+          "bz_stage_why": "视频阶段共用三采档",
           "bz_arch": "",
           "bz_arch_on": false,
           "bz_arch_why": "存档节点已并入 VAE 快速解码，改按阶段认片",
           "metadata": {
             "kind": "video",
-            "width": 1600,
-            "height": 896,
-            "duration": 17.1875,
+            "width": 1728,
+            "height": 3072,
+            "duration": 15.0625,
             "fps": 48,
-            "frame_count": 825
+            "frame_count": 723
           }
         },
-        "detail_info_cache": "━━━━━━━━━━━━━━━━━━━━━━\n📂 文件名称 : 超分_N458_0044.mp4\n📏 物理尺寸 : 1600 x 896\n🎞️ 总帧数量 : 825 帧\n⏱️ 播放时长 : 17 秒\n📉 视频帧率 : 48 FPS\n💾 文件体积 : 16.20 MB\n📼 编码格式 : MP4 (成品)\n━━━━━━━━━━━━━━━━━━━━━━\n✅ 输出路径 : K:\\ComfyUI_windows_portable\\ComfyUI\\output\\超分_N458_0044.mp4\n━━━━━━━━━━━━━━━━━━━━━━",
-        "bz_et_cumulative_time": "31秒",
+        "detail_info_cache": "━━━━━━━━━━━━━━━━━━━━━━\n📂 文件名称 : 超分_N807_0009.mp4\n📏 物理尺寸 : 1728 x 3072\n🎞️ 总帧数量 : 723 帧\n⏱️ 播放时长 : 15.1 秒\n📉 视频帧率 : 48 FPS\n💾 文件体积 : 61.16 MB\n📼 编码格式 : MP4 (成品)\n━━━━━━━━━━━━━━━━━━━━━━\n✅ 输出路径 : K:\\ComfyUI_windows_portable\\ComfyUI\\output\\超分_N807_0009.mp4\n━━━━━━━━━━━━━━━━━━━━━━",
+        "bz_et_cumulative_time": "12分58秒",
         "bz_video_only": true,
         "bz_info_fields": 9,
         "bz_info_has_path": true,
         "bz_painter_fps": 48,
-        "bz_painter_frames": 825
+        "bz_painter_frames": 723
       },
       "widgets_values": [
         24,
@@ -2957,8 +2836,8 @@
       "id": 811,
       "type": "BanZhang_RouteSwitch",
       "pos": [
-        5785.124068574194,
-        2470.979082806366
+        5732.299102704638,
+        2510.979082806366
       ],
       "size": [
         210,
@@ -3004,6 +2883,45 @@
         "count": 2,
         "selected": 1,
         "路数控件": ""
+      }
+    },
+    {
+      "id": 823,
+      "type": "ManualSigmas",
+      "pos": [
+        4364.234150939027,
+        2917.918986252189
+      ],
+      "size": [
+        242.6402198470123,
+        68.09466698993492
+      ],
+      "flags": {
+        "disabled": false
+      },
+      "order": 12,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            1135
+          ]
+        }
+      ],
+      "title": "4步",
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.42.0",
+        "Node name for S&R": "ManualSigmas"
+      },
+      "widgets_values": [
+        "1.000, 0.890, 0.699, 0.392, 0.0"
+      ],
+      "widgets_values_named": {
+        "sigmas": "1.000, 0.890, 0.699, 0.392, 0.0"
       }
     }
   ],
@@ -3193,30 +3111,6 @@
       "MODEL"
     ],
     [
-      862,
-      592,
-      2,
-      391,
-      1,
-      "CONDITIONING"
-    ],
-    [
-      542,
-      393,
-      0,
-      391,
-      4,
-      "H3_UPSCALE_PARAM"
-    ],
-    [
-      605,
-      393,
-      2,
-      391,
-      6,
-      "H3_TEMPORAL_PARAM"
-    ],
-    [
       874,
       262,
       0,
@@ -3279,22 +3173,6 @@
       264,
       0,
       "MODEL"
-    ],
-    [
-      1053,
-      282,
-      0,
-      391,
-      3,
-      "SIGMAS"
-    ],
-    [
-      1068,
-      629,
-      0,
-      277,
-      4,
-      "SIGMAS"
     ],
     [
       1074,
@@ -3369,14 +3247,6 @@
       "CONDITIONING"
     ],
     [
-      1090,
-      262,
-      0,
-      705,
-      1,
-      "MODEL"
-    ],
-    [
       1095,
       614,
       0,
@@ -3433,12 +3303,68 @@
       "VIDEO"
     ],
     [
+      1135,
+      823,
+      0,
+      277,
+      4,
+      "SIGMAS"
+    ],
+    [
+      1137,
+      262,
+      0,
+      705,
+      1,
+      "MODEL"
+    ],
+    [
+      1136,
+      262,
+      0,
+      391,
+      0,
+      "MODEL"
+    ],
+    [
+      862,
+      592,
+      2,
+      391,
+      1,
+      "CONDITIONING"
+    ],
+    [
       1114,
       811,
       0,
       391,
       2,
       "LATENT"
+    ],
+    [
+      1053,
+      282,
+      0,
+      391,
+      3,
+      "SIGMAS"
+    ],
+    [
+      542,
+      393,
+      0,
+      391,
+      4,
+      "H3_UPSCALE_PARAM"
+    ],
+    [
+      605,
+      393,
+      2,
+      391,
+      6,
+      "H3_TEMPORAL_PARAM"
     ],
     [
       1113,
@@ -3455,14 +3381,6 @@
       811,
       1,
       "LATENT"
-    ],
-    [
-      1116,
-      254,
-      0,
-      391,
-      0,
-      "MODEL"
     ]
   ],
   "groups": [
@@ -3470,7 +3388,7 @@
       "id": 1,
       "title": "基础模型",
       "bounding": [
-        1572.1567164251153,
+        1419.5117433584187,
         2283.5413580024633,
         583.4065967867007,
         567.1125234111009
@@ -3542,10 +3460,10 @@
   "config": {},
   "extra": {
     "ds": {
-      "scale": 0.7932923702664314,
+      "scale": 0.6556135291458483,
       "offset": [
-        -2716.1559837757723,
-        -2111.809714587398
+        -1815.1222187805668,
+        -2228.2084540122887
       ]
     },
     "frontendVersion": "1.59.10",
@@ -3556,11 +3474,6 @@
     "VHS_KeepIntermediate": true,
     "ue_links": [],
     "links_added_by_ue": []
-  },
-  "extensions": {
-    "seed_widgets": {
-      "277": 0
-    }
   },
   "version": 0.4,
   "seed_widgets": {
