@@ -190,7 +190,7 @@ export function installStageFlowUI(ui) {
         }
       }
     } catch (_) { /* 拓扑还原失败不阻断切工程 */ }
-    flow.repaint();
+    flow.repaint("ALL");
     paintRunBtn();
     void refreshFiles({ syncSelection: true });
   }
@@ -205,7 +205,9 @@ export function installStageFlowUI(ui) {
     const selected = ui.node.properties?.bzStageFlow?.sel;
     const archive = videos.find((s) => s.id === selected) || videos[videos.length - 1];
     return { stages: result.stages.map((s) => ({
-      kind: s.kind, enabled: onIds.has(s.id),
+      id: s.id, kind: s.kind, enabled: onIds.has(s.id),
+      slot: stageArchiveSlot(s, result.stages),
+      from: s.from || [],
       members: s.members || [], archive: !!archive && s.id === archive.id,
     })) };
   }

@@ -41,8 +41,9 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 
 ## External Components & Licenses
 
-- **Model mirror (Quark netdisk)**: the author keeps all models required by this pack in one place, ready to download:
-  [https://pan.quark.cn/s/70186cdde3ab?pwd=Lqse](https://pan.quark.cn/s/70186cdde3ab?pwd=Lqse) (extraction code included in the link).
+- **Model mirrors**: the author keeps all models required by this pack in one place, ready to download:
+  - Quark: [https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC](https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC) (extraction code: zQRC).
+  - Baidu: [https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666](https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666) (extraction code: 6666).
 - **ComfyUI-H3-Motion-Context** (GPLv3): Director Studio's latent-continuation math, tensor slicing and grid checks depend on it. A copy ships in `_h3mc/` under its own `LICENSE`; replace it with an upstream update if needed.
 - **MiniMax H3 model weights** (MiniMax H3 Community License, with territory and revenue restrictions), **NVIDIA VFX / DLSS / Topaz proprietary engines and binaries**, and **fonts** are not distributed with this repository; obtain them under their own licenses. Related nodes stay inactive without those engines.
 
@@ -63,6 +64,21 @@ The only case needing a separate agreement: bundling the code (or a modified ver
 Note: model weights carry their own license — the MiniMax H3 Community License has territory and revenue thresholds; confirm before commercial use. Third-party components listed in `NOTICE.md` (notably `_h3mc/`, GPLv3) are outside this authorization and keep their own terms.
 
 ## Changelog
+
+### 2026-12-05 (2)
+
+- Improved: **face repair** — optional H3 CLIP input for a dedicated single-face prompt, avoiding complex scene prompts interfering with close-ups (falls back to the upstream positive condition when not connected).
+- Added: **SAM3.1 face-tracking cache** — persists lightweight metadata and compressed low-res masks so parameter tweaks skip re-detection; automatic LRU cleanup.
+- Added: **scoped lossless H3 VAE encode acceleration** and VRAM cleanup — active only inside the encoder session, auto-falls back for unknown VAEs.
+- Fixed: **MoGe normals** — built-in normal estimation/render replaces a private upstream function; no longer fails to register on older ComfyUI builds.
+
+### 2026-12-05
+
+- New: **H3 multi-character swap** — single-person direct output plus multi-character normal/skeleton guidance, with native SAM3 tracking; merged from ComfyUI-BanZhang-H3-MultiSwap.
+- New: **Workflow Monitor** — an all-in-one dashboard for the whole workflow.
+- New: compact **LoRA quantization support** — int8 row-wise and NF4 group-wise dequantization for the in-house loader.
+- Added: LoRA INT8 loader updates, shot slicer, facefix, VAE decode, upscale, RIFE and RTX VFX improvements; Director Studio front-end and ripple/shot/clip board updates.
+- Removed: the legacy hot-reload module and its front-end file.
 
 ### 2026-11-30
 
@@ -149,7 +165,7 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 
 如果这套节点省了时间，欢迎请作者喝杯咖啡。完全自愿，与功能无关。
 
-下面是**打赏码**；后文「联系与更新」里的微信二维码用于加好友，两者不同。
+下面是**打赏码**；后文「⚠️💗有问题进群讨论」里的微信二维码用于加好友，两者不同。
 
 <table>
   <tr>
@@ -180,8 +196,9 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 
 ## 外部组件与许可说明
 
-- **模型网盘（夸克）**：作者已把本插件所需的全部模型汇总在一个网盘，直接下载即可：
-  [https://pan.quark.cn/s/70186cdde3ab?pwd=Lqse](https://pan.quark.cn/s/70186cdde3ab?pwd=Lqse)（提取码已含在链接里）。
+- **模型网盘**：作者已把本插件所需的全部模型汇总在网盘，直接下载即可：
+  - 夸克：[https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC](https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC)（提取码 zQRC）。
+  - 百度：[https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666](https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666)（提取码 6666）。
 - **ComfyUI-H3-Motion-Context**（GPLv3）：导演台的潜空间续写算术、钉帧切片、栅格校对依赖它。仓库内 `_h3mc/` 已随包内置一份实现，遵循其自带 `LICENSE`；如需上游更新可自行替换。
 - **MiniMax H3 模型权重**（MiniMax H3 Community License，含地域与营收门槛限制）、**NVIDIA VFX / DLSS / Topaz 专有引擎与二进制**、**字体**：不随本仓库分发，需按各自许可自行获取；相关节点未装引擎时不会生效。
 
@@ -202,6 +219,21 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 注意：模型权重有独立许可，MiniMax H3 Community License 含地域与营收门槛等限制，商用前请自行确认；`NOTICE.md` 所列第三方组件（尤其 `_h3mc/`，GPLv3）也不在可授权范围内，仍须遵守各自许可。
 
 ## 更新日志
+
+### 2026-12-05（二）
+
+- 优化：**人脸修复** —— 新增可选 H3 CLIP 输入，接上后自动启用专用单脸修复提示词，避免导演台复杂场景词干扰特写；不接则复用上游正条件。
+- 新增：**SAM3.1 人脸追踪缓存** —— 持久化轻量元数据与压缩低分辨率掩码，调参重跑秒过检测，自动 LRU 清理。
+- 新增：**作用域内 H3 VAE 无损编码加速**与显存水位清理 —— 仅在编码会话内生效，未知 VAE 自动回退原生路径。
+- 修复：**MoGe 法线计算** —— 内置法线估算/渲染替代上游私有函数，旧版 ComfyUI 不再注册失败。
+
+### 2026-12-05
+
+- 新增：**H3 多角色替换** —— 单人直出＋多角色法线/骨骼引导，接入原生 SAM3 追踪；合并自 ComfyUI-BanZhang-H3-MultiSwap。
+- 新增：**工作流全景总控台**节点，统一查看整条工作流状态。
+- 新增：**紧凑量化 LoRA 支持** —— 自家加载器支持 int8 逐行与 NF4 逐组反量化。
+- 更新：LoRA INT8 加载器、镜头切片、人脸修复、VAE 解码、放大、RIFE 与 RTX 视频特效；导演台前端、涟漪/镜头/分镜轨同步更新。
+- 移除：旧热重载模块及其前端文件。
 
 ### 2026-11-30
 
@@ -265,7 +297,7 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 - RelayVSR：新增下游消费检测，仅在下游真的接线时才报错。
 - README 增加模型网盘链接。
 
-## 联系与更新
+## ⚠️💗有问题进群讨论
 
 - B 站主页：[班长captain](https://space.bilibili.com/15838129?spm_id_from=333.788.0.0)
 - 微信：点开下方二维码放大后扫码
