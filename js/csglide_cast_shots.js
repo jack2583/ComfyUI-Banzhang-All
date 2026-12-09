@@ -148,11 +148,21 @@ export function installShots(ui) {
          按"空素材"编译 → 参考图全丢。症状是**媒体架显示"本段用 3"、
          导演台却报"本段媒体架槽位为空"**，两边打架，就是这条。 */
       if (mst && mst.shared) return widgetSnap(rn) || segMemSnap(rn, keyCid);
-      /* 架面已停在别的段：widget 是别的段的，绝不能碰，只信段记忆；记忆空就
-         如实返回 null（"这一段没素材"），不能拿别段/空架面填。
-         注意 cur 为空 = "还没停在任何段"，不是"停在别的段"，此时不存在串段
-         风险，照常读架面。 */
-      if (mst && mst.cur && String(mst.cur) !== keyCid) return segMemSnap(rn, keyCid);
+      /* 架面已停在别的段：先检查是不是同一段临时键刚升级成 keyCid，若是则认领并读当前架面；
+         否则 widget 确实是别的段的，绝不能碰，只信段记忆；记忆空就如实返回 null。 */
+      if (mst && mst.cur && String(mst.cur) !== keyCid) {
+        const shots = (proj() && Array.isArray(proj().shots)) ? proj().shots : [];
+        const shot = shots.find((s) => s && String(s.clip || "") === keyCid);
+        const sid = shot && shot.id ? String(shot.id) : "";
+        if (sid && (String(mst.cur) === sid || String(mst.cur) === "__new__" + sid)) {
+          try { rn.gmr.claimSegRack?.(mst.cur, keyCid); } catch (_) {}
+          if (live && live.slots) {
+            return clone({ slots: live.slots, fps: live.fps || 0, audio_out: live.audio_out || 0 });
+          }
+          return widgetSnap(rn) || segMemSnap(rn, keyCid);
+        }
+        return segMemSnap(rn, keyCid);
+      }
       /* 旧实例没有可用的内存架面时，使用序列化快照。 */
       return widgetSnap(rn) || segMemSnap(rn, keyCid);
     }
@@ -338,63 +348,99 @@ export function installShots(ui) {
     }
   }
 
-  /* 「任何工程都至少有一段」的唯一守卫（20261108 扩展成不变量）。
-     时间轴画的是档案里的段：只往 p.shots 塞对象，轴上什么都不会出现，
-     所以造完必须登记。以前只处理「新建节点 + 0 段」，片名没起来或档案
-     登记没跟上时轴就空 —— 用户看到的是「段偶尔全没了」。
-     三条洞各补一次：
-       · 缺片名 → 先补名（幂等，内部有 fromState 保护，不会顶掉已存工程）；
-       · 0 段 → 造默认段并登记（原逻辑）；
-       · 有段但没绑 clip、且档案确实空 → 只给没 clip 的段登记。
-     绝不主动清空 shot.clip：20261025 血案（一段变两段，不可逆）。
-     clipCount=-1 = 档案还没读回，此时不判，等 refresh 完成后再来。
-     登记失败当场收回，下次 boot 重来，不留半成品段。 */
-  let ensuringFirst = false;
-  async function ensureFirstShot() {
-    if (ensuringFirst) return;
-    const p = proj();
-    if (!(p.name || "").trim() && typeof ui.ensureProjectName === "function") {
-      ui.ensureProjectName();
+  /* 同一工程的初始化、重试和运行预检共用一次请求。 */
+  let firstShotTask;
+  let firstShotStatus;
+
+  function showFirstShotStatus(message) {
+    if (message && !firstShotStatus && ui.lanesWrap) {
+      firstShotStatus = document.createElement("div");
+      firstShotStatus.setAttribute("role", "status");
+      firstShotStatus.className = "bzf-meta";
+      ui.lanesWrap.insertBefore(firstShotStatus, ui.lanesWrap.children[1] || null);
     }
-    if (!(p.name || "").trim()) return;
-    if (typeof ui.registerShot !== "function") return;
-    ensuringFirst = true;
-    try {
-      /* 0 段：seedFromScreen 要求 idx < 0 才动手，显式归位，
-         避免「删光所有段后 idx 残留 0」把它挡掉。 */
+    if (firstShotStatus) {
+      firstShotStatus.textContent = message;
+      firstShotStatus.hidden = !message;
+    }
+  }
+
+  function ensureFirstShot({ after, validate = false } = {}) {
+    const p = proj();
+    if (!(p.name || "").trim()) ui.ensureProjectName?.();
+    if (!(p.name || "").trim() || !ui.registerShot) return Promise.resolve(false);
+    const name = p.name;
+    if (firstShotTask?.project === p && firstShotTask.name === name) return firstShotTask.promise;
+    const activeShot = p.shots[p.idx];
+    if (!validate && !after && activeShot?.clip && ui.monitor?.clipRowOf?.(activeShot.clip)) {
+      showFirstShotStatus("");
+      return Promise.resolve(true);
+    }
+    const stillCurrent = () => proj() === p && p.name === name;
+    if (!activeShot?.clip || !ui.monitor?.clipRowOf?.(activeShot.clip)) {
+      showFirstShotStatus("第 1 段 · 正在同步档案…");
+    }
+    const promise = syncFirstShot(p, name, stillCurrent, after).catch((error) => {
+      if (stillCurrent()) showFirstShotStatus("第 1 段 · " + (error?.message || String(error)));
+      return false;
+    }).finally(() => {
+      if (firstShotTask?.promise === promise) firstShotTask = null;
+    });
+    firstShotTask = { project: p, name, promise };
+    return promise;
+  }
+
+  async function syncFirstShot(p, name, stillCurrent, after) {
+    if (after) await after;
+    if (!stillCurrent()) return false;
+    const res = await api.fetchApi("/cglide/chain/summary?name=" + encodeURIComponent(name), { cache: "no-store" });
+    const data = await res.json();
+    if (!stillCurrent()) return false;
+    if (!res.ok || !Array.isArray(data.clips)) throw new Error("档案读取失败，请重试");
+
+    if (data.clips.length) {
+      const previous = p.shots[p.idx];
+      if (!previous?.clip || !ui.monitor?.clipRowOf?.(previous.clip)) await ui.monitor.refresh();
+      if (!stillCurrent()) return false;
+      // 对账可能重排段序，保持原本要操作的段。
+      const i = previous ? p.shots.indexOf(previous) : p.idx;
+      const shot = p.shots[i];
+      const row = data.clips.find((clip) => clip.id === shot?.clip)
+        || (shot?.id && data.clips.find((clip) => clip.shot === shot.id));
+      if (!row) throw new Error("已有分段档案，但当前段尚未绑定，请重新同步");
+      p.idx = i;
+      shot.clip = row.id;
+      if (!previous) {
+        if (row.state) shot.state = clone(row.state);
+        ui.restoreShotRack(shot);
+        ui.load(JSON.stringify(shot.state));
+      }
+      ui.st.chain = { ...ui.st.chain, name, clip: row.id, shot: shot.id };
+    } else {
+      if (data.broken?.length) throw new Error("发现损坏的分段档案，请先恢复档案");
       if (!p.shots.length) {
         p.idx = -1;
         seedFromScreen(p);
-        const shot = p.shots[0];
-        if (!shot) return;
-        ui.commit();
-        ui.paintSegTools();
-        await ui.registerShot(shot);
-        if (!shot.clip) {
-          p.shots = [];
-          p.idx = -1;
-          ui.commit();
-          ui.paintSegTools();
-          return;
-        }
-        broadcastSeg("seg");
-        return;
       }
-      /* 有段：只在「档案一段都没有」时给没绑定的段补登记。
-         有 clip 的段绝不碰；档案未读回（-1）或已有段（>0）都交给对账。 */
-      const cn = (ui.monitor && ui.monitor.clipCount) ? ui.monitor.clipCount() : -1;
-      if (cn !== 0) return;
-      const pending = p.shots.filter((s) => s && !s.clip);
-      if (!pending.length) return;
-      for (const shot of pending) await ui.registerShot(shot);
-      if (p.shots.some((s) => s && s.clip)) {
-        ui.commit();
-        ui.paintSegTools();
-        broadcastSeg("seg");
-      }
-    } finally {
-      ensuringFirst = false;
+      if (p.shots.length !== 1) throw new Error("档案为空，但画布有多段，请先恢复工程档案");
+      p.idx = 0;
+      const shot = p.shots[0];
+      // 后端已确认零段，沿用分段 uid 重试，避免重复登记。
+      delete shot.clip;
+      if (shot.state?.chain) shot.state.chain.clip = "";
+      if (ui.st?.chain) ui.st.chain.clip = "";
+      ui.commit();
+      ui.paintSegTools();
+      await ui.registerShot(shot);
+      if (!stillCurrent()) return false;
+      if (!shot.clip) throw new Error("档案登记失败，点运行可重试");
+      ui.st.chain = { ...ui.st.chain, name, clip: shot.clip, shot: shot.id };
     }
+    ui.commit();
+    ui.paintSegTools();
+    broadcastSeg("seg");
+    showFirstShotStatus("");
+    return true;
   }
 
   /* 新分段默认潜空间续写（工程链路的常规档位）；继承了明确文件来源的
@@ -780,7 +826,7 @@ export function installShots(ui) {
       保底一段）。不走 addShot —— 那条路的 seedFromScreen 会把屏幕上刚删掉
       的内容又变成第 1 段；这里要的是一张白纸：默认画布 / 默认时长 / 无参考，
       照常登记上轴。 */
-  function restoreDefaultShot(silent) {
+  function restoreDefaultShot(after) {
     try {
       const p = proj();
       const s = detachChain(blankState());
@@ -791,8 +837,7 @@ export function installShots(ui) {
       ui.load(JSON.stringify(s));
       ui.commit();
       ui.paintSegTools();
-      if (!silent) ui.lanesFlash("已补回一段默认设置的新段 —— 时间轴永远保底一段");
-      void ui.registerShot(shot);
+      return ensureFirstShot({ after });
     } catch (e) {
       console.error("[H3 Studio] 补回默认段失败：", e);
     }

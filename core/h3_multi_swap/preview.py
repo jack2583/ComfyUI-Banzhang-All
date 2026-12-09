@@ -46,12 +46,21 @@ def payload(panel, result, refs, state, stage, mode, report, prompt="", source_f
     # 额外保留整个镜头的追踪时间轴（上游产生的真实预览），而非伪造动画。
     # 引导序列使用确定性 approval 哈希复用缓存，避免重复预览在 temp 目录堆积。
     guide_key = "guide:" + (state.get("approval") or state.get("source_key") or "default")
+    if mode in ("骨骼引导", "法线引导"):
+        guide_key += ":track-recovery-v1"
+    if mode == "骨骼引导":
+        guide_key += ":adaptive-blocks-v3"
+    source_sequence = frame_files(source_frames, "source:" + state["source_key"]) if source_frames is not None else None
+    guide_sequence = None
+    if stage != "识别人物":
+        guide_sequence = source_sequence if result[4] is source_frames else frame_files(result[4], guide_key)
     return {
         "panels": panel["frames"],
         "indices": indices,
         "count": int(panel["count"]),
         "timeline": panel.get("timeline", []),
         "lost": panel.get("lost", []),
+        "track_recovery": report.get("track_recovery", {}),
         "cuts": report.get("cuts", []),
         "refs": [jpeg(x[0], 180) if x is not None else None for x in refs],
         "subject_thumbs": _subject_thumbs(panel, source_frames),
@@ -61,8 +70,8 @@ def payload(panel, result, refs, state, stage, mode, report, prompt="", source_f
         "stage": stage,
         "mode": mode,
         "prompt": prompt,
-        "source_sequence": frame_files(source_frames, "source:" + state["source_key"]) if source_frames is not None else None,
-        "guide_sequence": frame_files(result[4], guide_key) if stage != "识别人物" else None,
+        "source_sequence": source_sequence,
+        "guide_sequence": guide_sequence,
     }
 
 
