@@ -39,6 +39,14 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 
 <a href="assets/mv-studio.png"><img src="assets/mv-studio.png" width="560" alt="MV production"></a>
 
+**Image-driven generation**: multi-image references flow through Director Studio to drive H3 video output.
+
+<a href="assets/image-driven.jpg"><img src="assets/image-driven.jpg" width="560" alt="Image-driven generation"></a>
+
+**Seamless multi-segment continuation**: timeline-aligned chaining with per-segment parameters and one-click full-film render.
+
+<a href="assets/seamless-continuation.jpg"><img src="assets/seamless-continuation.jpg" width="560" alt="Seamless multi-segment continuation"></a>
+
 ## External Components & Licenses
 
 - **Model mirrors**: the author keeps all models required by this pack in one place, ready to download:
@@ -63,7 +71,23 @@ The only case needing a separate agreement: bundling the code (or a modified ver
 
 Note: model weights carry their own license — the MiniMax H3 Community License has territory and revenue thresholds; confirm before commercial use. Third-party components listed in `NOTICE.md` (notably `_h3mc/`, GPLv3) are outside this authorization and keep their own terms.
 
+## Ready-made Workflows
+
+A ready-to-use three-pass workflow is included in [`workflows/`](workflows/) — download the JSON and drag it into ComfyUI.
+
 ## Changelog
+
+### 2026-12-09
+
+- New: **Christmas desktop snow** (Apache-2.0, by Xiaotang / Renly1994) — optional festive overlay, with its own LICENSE / NOTICE.
+- Improved: **Director Studio** video take matching — picks the right take by comparing the local output against archived films, avoiding wrong-version edits.
+- Updated: video snapshot, smart snap, VRAM monitor and project sync front-end.
+- Removed: an obsolete `_h3mc/example_workflows` sample JSON.
+
+### 2026-12-08
+
+- New: a ready-made three-pass workflow in `workflows/` (`minimax h3-三采-1202.json`). All future workflow files will live in this folder.
+- 新增：成品三采工作流 `workflows/minimax h3-三采-1202.json`；以后工作流统一放这个目录。
 
 ### 2026-12-05 (2)
 
@@ -194,6 +218,14 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 
 <a href="assets/mv-studio.png"><img src="assets/mv-studio.png" width="560" alt="MV 视频制作"></a>
 
+**图片驱动生成**：多张参考图经导演台驱动 H3 视频产出。
+
+<a href="assets/image-driven.jpg"><img src="assets/image-driven.jpg" width="560" alt="图片驱动生成"></a>
+
+**多段无缝续接**：时间轴对齐续写，逐段参数独立，一键渲染全片。
+
+<a href="assets/seamless-continuation.jpg"><img src="assets/seamless-continuation.jpg" width="560" alt="多段无缝续接"></a>
+
 ## 外部组件与许可说明
 
 - **模型网盘**：作者已把本插件所需的全部模型汇总在网盘，直接下载即可：
@@ -218,7 +250,23 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 
 注意：模型权重有独立许可，MiniMax H3 Community License 含地域与营收门槛等限制，商用前请自行确认；`NOTICE.md` 所列第三方组件（尤其 `_h3mc/`，GPLv3）也不在可授权范围内，仍须遵守各自许可。
 
+## 成品工作流
+
+成品三采工作流已放进 [`workflows/`](workflows/) 目录，下载 JSON 直接拖进 ComfyUI 即可使用。
+
 ## 更新日志
+
+### 2026-12-09
+
+- 新增：**圣诞桌面飘雪**（Apache-2.0，作者小唐 / Renly1994）——可选节日装饰，自带 LICENSE / NOTICE。
+- 优化：**导演台**视频版本匹配——用本机输出与归档成片逐字节比对认版本，避免改错版本。
+- 更新：视频快照、智能吸附、显存监视器、工程同步前端。
+- 移除：过期的 `_h3mc/example_workflows` 示例 JSON。
+
+### 2026-12-08
+
+- 新增：成品三采工作流 `workflows/minimax h3-三采-1202.json`；以后工作流统一放这个目录。
+- New: a ready-made three-pass workflow in `workflows/` (`minimax h3-三采-1202.json`). All future workflow files will live in this folder.
 
 ### 2026-12-05（二）
 

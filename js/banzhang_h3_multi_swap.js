@@ -20,6 +20,7 @@ const LABELS = {
     pose_keypoint: "骨骼关键点",
     pose_backend: "骨骼来源",
     ref_image_size: "参考图精度",
+    ref_encode_mode: "编码加速",
     source_audio: "原始音频",
     shot_manifest: "分镜清单",
     guide_mode: "引导方式",
@@ -321,12 +322,13 @@ class Studio {
             this.render();
         });
         this.lockBtn.title = "保护区域（仅法线引导有效）";
-        tools.append(
+        this.bindingTools = [
             this.pointBtn,
             this.lockBtn,
             btn("清本帧", () => this.clearFrame()),
             btn("清空", () => this.clearAll())
-        );
+        ];
+        tools.append(...this.bindingTools);
         secHead.append(tools);
         this.root.append(secHead);
 
@@ -345,7 +347,7 @@ class Studio {
             ["骨骼引导", "骨骼多人"],
         ]) {
             const b = btn(text, () => {
-                if (this.busy || this.mode.value === val) return;
+                if (this.busy || this.uploading || this.mode.value === val) return;
                 this.mode.value = val;
                 this.mode.callback?.(val);
                 if (val !== "法线引导" && this.active === "lock") this.active = "1";
@@ -358,7 +360,7 @@ class Studio {
             this.modeBar.append(b);
         }
         const driveWrap = el("label", "bzms-toggle-wrap");
-        driveWrap.title = "锁定原视频音频参与 H3 采样（需连接音频 VAE 与原始音频）";
+        driveWrap.title = "从本段首帧用原声引导口型（需连接音频 VAE 与原始音频）";
         driveWrap.append(el("span", "", "音频驱动"));
         this.driveCheck = el("input", "bzms-switch");
         this.driveCheck.type = "checkbox";
@@ -535,7 +537,9 @@ class Studio {
         this.scrubber.max = Math.max(0, cached.count - 1);
         this.scrubber.value = this.frame;
         this.setTransportEnabled(true);
-        this.tab = cached.stage === "识别人物" ? "track" : cached.guide_sequence ? "guide" : "source";
+        this.tab = this.mode.value === "单人直出" || cached.mode === "单人直出"
+            ? "source"
+            : cached.stage === "识别人物" ? "track" : cached.guide_sequence ? "guide" : "source";
         this.render();
     }
 
@@ -595,6 +599,14 @@ class Studio {
         }
         const isSingle = this.mode.value === "单人直出";
         this.root.classList.toggle("bzms-single-mode", isSingle);
+        for (const button of this.bindingTools) button.disabled = isSingle;
+        if (isSingle) {
+            this.active = "1";
+            this.point = false;
+            this.pointBtn.classList.remove("active");
+            this.pointBtn.textContent = "补漏";
+        }
+        if (!this.data) this.metaLeft.textContent = isSingle ? "接入视频与参考图 1，或填写自定义提示词" : "连接视频与 SAM3 后识别";
         this.lockBtn.disabled = this.mode.value !== "法线引导";
         if (this.poseRow) {
             this.poseRow.hidden = this.mode.value !== "骨骼引导";
@@ -685,6 +697,7 @@ class Studio {
 
     async upload(key, file) {
         if (!file || this.busy || this.uploading) return;
+        if (this.mode.value === "单人直出" && key !== "1") return;
         const port = this.node.inputs?.find((x) => x.name === `picture_${key}`);
         if (port?.link != null) {
             this.setStatus("已连接外部参考图，请先断开连线再上传。", true);
@@ -839,7 +852,7 @@ class Studio {
         this.progress.value = 0;
         this.setStatus({
             "识别人物": "正在识别人物…",
-            [RUN_STAGE]: "正在生成引导并构建替换条件…",
+            [RUN_STAGE]: this.mode.value === "单人直出" ? "正在编码原片并构建单人替换条件…" : "正在生成引导并构建替换条件…",
         }[stage]);
         try {
             const result = await app.queuePrompt(0, 1, stage === "识别人物" ? [String(this.node.id)] : undefined);
@@ -869,7 +882,7 @@ class Studio {
             source_sequence: data.source_sequence || null,
             guide_sequence: data.guide_sequence || null,
         };
-        if (!data.shot?.inherited) writeState(this.selection, data.state);
+        if (data.mode !== "单人直出" && !data.shot?.inherited) writeState(this.selection, data.state);
         if (data.shot?.needs_binding) {
             const slicer = this.node.graph?.getNodeById?.(data.shot.slicer_node_id);
             const index = slicer?.widgets?.find((widget) => widget.name === "🎯 当前段落");
@@ -891,7 +904,7 @@ class Studio {
         this.scrubber.value = this.frame;
         this.setTransportEnabled(data.count > 0);
         this.pause();
-        this.tab = detected ? "track" : "guide";
+        this.tab = data.mode === "单人直出" ? "source" : detected ? "track" : "guide";
         this.progress.value = 100;
         if (detected || data.stage === "预览引导") this.finishRun();
         else this.setStage("识别人物");
@@ -899,7 +912,9 @@ class Studio {
         this.render();
         this.scheduleFit();
         this.setStatus(
-            data.shot?.reentry && data.shot.reentry !== "review"
+            data.mode === "单人直出"
+                ? "单人替换条件已就绪 · 等待下游采样完成"
+                : data.shot?.reentry && data.shot.reentry !== "review"
                 ? `第 ${data.shot.index}/${data.shot.total} 段已自动找回角色 · 引导已显示`
                 : data.shot?.needs_binding
                 ? `第 ${data.shot.index}/${data.shot.total} 段需要重新点选人物，绑定后可继续。`
@@ -914,12 +929,32 @@ class Studio {
     }
 
     _getLinkedOriginNode(key) {
-        const port = this.node.inputs?.find((x) => x.name === `picture_${key}`);
-        if (!port || port.link == null) return null;
+        let port = this.node.inputs?.find((x) => x.name === `picture_${key}`);
         const graph = this.node.graph || app.graph;
-        const link = graph?.links?.[port.link] || (typeof graph?.getLink === "function" ? graph.getLink(port.link) : null);
-        if (!link) return null;
-        return graph?.getNodeById?.(link.origin_id) || null;
+        const seen = new Set();
+        while (port?.link != null && !seen.has(port.link)) {
+            seen.add(port.link);
+            const link = graph?.getLink?.(port.link) || graph?.links?.[port.link];
+            const origin = link && graph?.getNodeById?.(link.origin_id);
+            if (!origin) return null;
+
+            const type = origin.comfyClass || origin.type;
+            const imageInputs = (origin.inputs || []).filter((input) => input.type === "IMAGE");
+            if (type === "BanZhang_BEN3_RMBG") {
+                // 三路独立，未接入的槽位不能借用旁边角色的图片。
+                const inputName = [ "🖼️ 图像1", "🖼️ 图像2", "🖼️ 图像3" ][link.origin_slot];
+                port = imageInputs.find((input) => input.name === inputName);
+            } else if (type === "Reroute") {
+                port = origin.inputs?.[0];
+            } else {
+                const preview = origin.imgs?.[0];
+                if (origin.widgets?.some((w) => w.name === "image" && typeof w.value === "string" && w.value)
+                    || (preview?.complete && (preview.naturalWidth || preview.width))) return origin;
+                // 缩放、裁剪等只有一个图像输入时才能确定来源。
+                port = imageInputs.length === 1 ? imageInputs[0] : null;
+            }
+        }
+        return null;
     }
 
     _toThumbDataURL(img, maxSide = 128) {
@@ -1002,10 +1037,18 @@ class Studio {
 
     renderCards() {
         const state = readState(this.selection);
+        const isSingle = this.mode.value === "单人直出";
         this.cards.replaceChildren();
         const thumbs = this.data?.subject_thumbs || {};
 
         for (const key of ["1", "2", "3"]) {
+            if (isSingle && key !== "1") {
+                const inactive = btn(SLOT_TITLES[key], null);
+                inactive.disabled = true;
+                inactive.title = "多人模式可用";
+                this.cards.append(inactive);
+                continue;
+            }
             const card = el("div", "bzms-card");
             card.style.setProperty("--slot", COLORS[key]);
             card.classList.toggle("active", this.active === key);
@@ -1017,7 +1060,7 @@ class Studio {
             };
 
             const personBox = el("div", "bzms-thumb-person");
-            const boundId = this._firstBoundId(state, key);
+            const boundId = isSingle ? null : this._firstBoundId(state, key);
             if (boundId && thumbs[boundId]) {
                 const img = el("img");
                 img.src = thumbs[boundId];
@@ -1067,7 +1110,7 @@ class Studio {
                     if (this.busy) return;
                     const st = readState(this.selection);
                     let changed = false;
-                    for (const f of Object.values(st.frames || {})) {
+                    for (const f of isSingle ? [] : Object.values(st.frames || {})) {
                         if (f?.[key]) {
                             delete f[key];
                             changed = true;
@@ -1080,22 +1123,74 @@ class Studio {
                     if (changed) {
                         st.approval = "";
                         writeState(this.selection, st);
-                        if (this.data) this.tab = "track";
+                        if (this.data && !isSingle) this.tab = "track";
                         this.render();
-                        this.setStatus(`${SLOT_TITLES[key]} 已解除绑定。`);
+                        this.setStatus(isSingle ? "红色参考图已移除。" : `${SLOT_TITLES[key]} 已解除绑定。`);
                     }
                 },
                 "bzms-clear-slot"
             );
-            clearBtn.setAttribute("aria-label", `解除 ${SLOT_TITLES[key]}`);
+            clearBtn.setAttribute("aria-label", isSingle ? "移除红色参考图" : `解除 ${SLOT_TITLES[key]}`);
 
             const topRow = el("div", "bzms-card-top");
             topRow.append(el("b", "", SLOT_TITLES[key]), clearBtn);
             const pairRow = el("div", "bzms-card-pair");
             pairRow.append(personBox, arrow, target);
-            const sub = el("small", "bzms-card-sub", boundId ? `ID:${boundId} · ${frameCount}帧` : "未绑定");
+            const sub = el("small", "bzms-card-sub", isSingle ? "自动启用" : boundId ? `ID:${boundId} · ${frameCount}帧` : "未绑定");
 
-            card.append(topRow, pairRow, sub, fileInput);
+            card.append(topRow, pairRow, sub);
+            if (this.mode?.value === "骨骼引导") {
+                const rawVal = Number(state.height_scales?.[key]);
+                const curScale = Number.isFinite(rawVal) ? Math.max(0.35, Math.min(1.2, rawVal)) : 1.0;
+                const scaleRow = el("div", "bzms-card-scale");
+                scaleRow.title = "骨骼引导身高比例（拖动调整，双击恢复 1.00；小动物/Q版建议 0.45~0.65）";
+                const scaleLabel = el("span", "bzms-scale-lbl", "身高");
+                const slider = el("input", "bzms-scale-slider");
+                slider.type = "range";
+                slider.min = "0.35";
+                slider.max = "1.20";
+                slider.step = "0.05";
+                slider.value = curScale.toFixed(2);
+                const valTxt = el("span", "bzms-scale-val", `${curScale.toFixed(2)}x`);
+                valTxt.classList.toggle("is-custom", Math.abs(curScale - 1.0) > 0.01);
+
+                const stop = (e) => e.stopPropagation();
+                scaleRow.addEventListener("pointerdown", stop);
+                scaleRow.addEventListener("click", stop);
+                slider.addEventListener("input", (e) => {
+                    e.stopPropagation();
+                    const v = Number(slider.value);
+                    valTxt.textContent = `${v.toFixed(2)}x`;
+                    valTxt.classList.toggle("is-custom", Math.abs(v - 1.0) > 0.01);
+                });
+                const commitScale = (v) => {
+                    const st = readState(this.selection);
+                    const nextScales = { ...(st.height_scales || {}) };
+                    const clamped = Math.round(Math.max(0.35, Math.min(1.2, v)) * 100) / 100;
+                    if (Math.abs(clamped - 1.0) <= 0.005) {
+                        delete nextScales[key];
+                    } else {
+                        nextScales[key] = clamped;
+                    }
+                    st.height_scales = nextScales;
+                    st.approval = "";
+                    writeState(this.selection, st);
+                    slider.value = clamped.toFixed(2);
+                    valTxt.textContent = `${clamped.toFixed(2)}x`;
+                    valTxt.classList.toggle("is-custom", Math.abs(clamped - 1.0) > 0.01);
+                };
+                slider.addEventListener("change", (e) => {
+                    e.stopPropagation();
+                    commitScale(Number(slider.value));
+                });
+                scaleRow.addEventListener("dblclick", (e) => {
+                    e.stopPropagation();
+                    commitScale(1.0);
+                });
+                scaleRow.append(scaleLabel, slider, valTxt);
+                card.append(scaleRow);
+            }
+            card.append(fileInput);
             this.cards.append(card);
         }
 
@@ -1117,6 +1212,8 @@ class Studio {
         if (!this.playing) this.renderCards();
         const d = this.data;
         if (!d) return;
+        const isSingle = this.mode.value === "单人直出";
+        if (isSingle) this.tab = "source";
 
         const nonce = ++this.serial;
         this.masks = [];
@@ -1139,7 +1236,7 @@ class Studio {
         const bindings = state.frames?.[String(this.frame)] || {};
         const assigned = (id) => Object.keys(bindings).find((k) => bindings[k].selected?.includes(id));
 
-        if (d.lost?.length) {
+        if (!isSingle && d.lost?.length) {
             this.lost.append(el("small", "", "缺失区间："));
             for (const r of d.lost.slice(0, 8)) {
                 this.lost.append(
@@ -1151,7 +1248,7 @@ class Studio {
                 );
             }
         }
-        if (d.cuts?.length) {
+        if (!isSingle && d.cuts?.length) {
             this.lost.append(el("small", "", `检测到 ${d.cuts.length} 处切镜`));
         }
 
@@ -1252,8 +1349,8 @@ class Studio {
             }
         } catch {
             if (nonce === this.serial) {
-                this.drawPlaceholder("预览已过期，请重新识别");
-                this.setStatus("临时预览文件不存在，请重新识别。", true);
+                this.drawPlaceholder(isSingle ? "预览已过期，请重新执行替换" : "预览已过期，请重新识别");
+                this.setStatus(isSingle ? "临时预览文件不存在，请重新执行替换。" : "临时预览文件不存在，请重新识别。", true);
             }
         }
     }
