@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -5385,9 +5386,233 @@ def _dir_size_mb(path):
     return round(total / 1048576.0, 1)
 
 
+# --------------------------------------------------------------------------
+# 历史列表缓存（20261217「历史下拉加载很卡」根治）
+# --------------------------------------------------------------------------
+# 慢在哪：一个工程一个 SQLite 库，几百个工程就是几百个库。旧实现每个工程都走
+# store._connect —— 那条路要开读写连接 + `PRAGMA journal_mode=WAL`（Windows 上
+# 每次都要拿文件锁、动 -wal 头），实测 462 个库 **21.7 秒**，而且这些连接会永久
+# 留在 store._conns 里（等于常驻 462 个句柄）；再叠上每段 load_clip、每目录一次
+# os.walk 算体积，冷启动第一次点「🕘 历史」要 80 秒以上 —— 用户看到的「卡」就是它。
+#
+# 现在三件事：
+#   1) 列表只读：用 `mode=ro` 连接（同样 462 个库 2.0 秒，不建库、不写 WAL、
+#      不进 store 连接缓存），一条 SQL 把整库段行取回来，不再逐段 load_clip；
+#   2) 结果缓存：按「目录 / project.db / project.db-wal 的 (mtime,size)」当指纹，
+#      指纹没变就直接用上次那行，连库都不开；变了只重扫这一个工程；
+#   3) 缓存落盘：output/h3_history_index.json，ComfyUI 重启后第一次点开也是秒出，
+#      不必再重扫全盘。
+# 体积（sizeMB）跟着行一起缓存：目录或库一动，这一行重扫，体积自然跟着更新。
+_HIST_ROWS = {}                 # 目录名 -> {"sig": tuple, "row": dict}
+_HIST_ROWS_LOCK = threading.RLock()
+_HIST_DISK_NAME = "h3_history_index.json"
+# 菜单结果头缓存：5 秒内重复点开不再算指纹（关掉菜单又点开是最常见的动作）。
+_HIST_PAYLOAD = {"at": 0.0, "key": None, "payload": None}
+_HIST_PAYLOAD_TTL = 5.0
+
+
+def _hist_sig(d):
+    """一个工程的变更指纹：目录 + 库 + WAL 的 (mtime_ns, size)。
+
+    WAL 必须算进来：库的写入先落在 -wal 里，主库文件可能长时间不动，只看
+    project.db 会把「刚跑完一段」判成没变，历史列表的时间就停在旧值上。
+    """
+    sig = []
+    for rel in ("", "project.db", "project.db-wal"):
+        p = os.path.join(d, rel) if rel else d
+        try:
+            st = os.stat(p)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _hist_sig_from_json(sig):
+    """落盘的指纹（JSON 里是 list）还原成和 _hist_sig 一样的 tuple 形状，供比较。"""
+    try:
+        return tuple(tuple(x) if isinstance(x, (list, tuple)) else None for x in sig)
+    except Exception:
+        return None
+
+
+def _hist_load_disk():
+    """读磁盘缓存（只在内存缓存为空时调用一次）。读不出来就当地毯上没东西。"""
+    path = os.path.join(_out_dir(), _HIST_DISK_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(rows, dict):
+        return
+    for k, v in rows.items():
+        if not isinstance(v, dict) or not isinstance(v.get("row"), dict):
+            continue
+        sig = _hist_sig_from_json(v.get("sig"))
+        if sig is None:
+            continue
+        _HIST_ROWS[str(k)] = {"sig": sig, "row": v["row"]}
+
+
+def _hist_save_disk():
+    """把缓存写盘（原子替换）。写失败只影响下次冷启动速度，绝不影响列表本身。"""
+    path = os.path.join(_out_dir(), _HIST_DISK_NAME)
+    try:
+        with _HIST_ROWS_LOCK:
+            data = {
+                "v": 1,
+                "at": time.time(),
+                "rows": {k: {"sig": [list(x) if x else None for x in v["sig"]],
+                             "row": v["row"]}
+                         for k, v in _HIST_ROWS.items()},
+            }
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _hist_row_dict(dirname, nm, d, seg, total_frames, playable, pending,
+                   w, h, latest, is_db, size_mb=None):
+    """把扫出来的数字拼成前端那一行（口径与旧实现逐字一致）。"""
+    if seg == 0:
+        status = "empty"
+    elif playable == seg:
+        status = "film"
+    elif playable > 0:
+        status = "miss"
+    else:
+        status = "todo"
+    try:
+        created = os.path.getctime(d)
+    except Exception:
+        created = 0
+    opened = latest or created
+    return {
+        "name": nm,
+        "dir": dirname,
+        "segCount": seg,
+        "totalFrames": total_frames,
+        "w": w,
+        "h": h,
+        "status": status,
+        "pending": pending,
+        "playable": playable,
+        "backend": "db" if is_db else "json",
+        "createdAt": round(created, 2),
+        "openedAt": round(opened, 2),
+        "sizeMB": _dir_size_mb(d) if size_mb is None else size_mb,
+    }
+
+
+def _hist_row_fast(dirname, nm, d):
+    """只读扫一个 DB 工程（不建库、不写 WAL、不进 store 连接缓存）。
+
+    一条 SQL 取整库段行，再在内存里按 meta.order 走一遍 —— 旧实现是
+    逐段 store.load_clip_doc（每段一次 SELECT + 一次 state 查询）。读不出来
+    （库被独占 / 半截 WAL 等）直接抛异常，由调用方回落到旧实现。
+    """
+    path = os.path.join(d, "project.db")
+    uri = "file:%s?mode=ro" % path.replace("\\", "/")
+    conn = sqlite3.connect(uri, uri=True, timeout=3)
+    try:
+        meta = {}
+        for row in conn.execute("SELECT key, value FROM meta"):
+            meta[row[0]] = row[1]
+        shots = conn.execute(
+            "SELECT cid, frames, pending, updated_at, meta_json FROM shots"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    try:
+        order = json.loads(meta.get("order") or "[]")
+    except Exception:
+        order = []
+    if not isinstance(order, list):
+        order = []
+    by_cid = {str(r[0]): r for r in shots}
+
+    seg = len(order)
+    total_frames = 0
+    playable = 0
+    pending = False
+    w = h = 0
+    latest = 0.0
+    for cid in order:
+        r = by_cid.get(str(cid))
+        if r is None:
+            continue          # 库里没有这段 = 真没有，与 load_clip 返回 None 同口径
+        total_frames += int(r[1] or 0)
+        if r[2]:
+            pending = True
+        try:
+            doc = json.loads(r[4] or "{}")
+        except Exception:
+            doc = {}
+        if not isinstance(doc, dict):
+            doc = {}
+        fp = doc.get("film")
+        if fp and os.path.isfile(fp):
+            playable += 1
+        tp = doc.get("take_params")
+        if isinstance(tp, dict):
+            try:
+                cur_take = max(1, int(doc.get("current_take") or 1))
+            except Exception:
+                cur_take = 1
+            cur = tp.get(str(cur_take))
+            if not w and isinstance(cur, dict) and int(cur.get("w") or 0):
+                w, h = int(cur["w"]), int(cur.get("h") or 0)
+        try:
+            latest = max(latest, float(r[3] or 0))
+        except Exception:
+            pass
+    return _hist_row_dict(dirname, nm, d, seg, total_frames, playable, pending,
+                          w, h, latest, True)
+
+
+def _hist_row_legacy(dirname, nm, d):
+    """旧实现（store 读写连接 + 逐段 load_clip）。只留给 :ro 读不出来的库
+    和老的 JSON 工程 —— 慢是慢，但口径和以前完全一样，不会因此少一行。"""
+    is_db = store.has_db(d)
+    ch = load_chain(nm)
+    order = [str(c) for c in (ch.get("order") or [])]
+    seg = len(order)
+    total_frames = 0
+    playable = 0
+    pending = False
+    w = h = 0
+    latest = 0.0
+    for cid in order:
+        m = load_clip(nm, cid)
+        if not m:
+            continue
+        total_frames += int(m.get("frames") or 0)
+        if m.get("pending"):
+            pending = True
+        fp = m.get("film")
+        if fp and os.path.isfile(fp):
+            playable += 1
+        tp = (m.get("take_params") or {}).get(
+            str(max(1, int(m.get("current_take") or 1)))) or {}
+        if not w and int(tp.get("w") or 0):
+            w, h = int(tp["w"]), int(tp.get("h") or 0)
+        try:
+            latest = max(latest, float(m.get("updated") or 0))
+        except Exception:
+            pass
+    return _hist_row_dict(dirname, nm, d, seg, total_frames, playable, pending,
+                          w, h, latest, is_db)
+
+
 def history_list(include_sys=False):
-    """历史旧工程清单（轻量）：新 DB 工程 / 老 JSON 工程都走公共加载函数
-    （load_chain / load_clip 对 store 透明），只读文档、**不跑 ffprobe**。
+    """历史旧工程清单（带缓存）：新 DB 工程 / 老 JSON 工程都走公共加载函数，
+    只读文档、**不跑 ffprobe**。
 
     状态口径：
       empty 空工程 · todo 只有潜空间没成片 · miss 部分段有成片 · film 全段成片。
@@ -5396,80 +5621,64 @@ def history_list(include_sys=False):
     隐藏，include_sys=True 才列出（前端「显示系统工程」开关）。
     """
     root = os.path.join(_out_dir(), "h3_chain")
-    def _is_sys(d):
-        return d.startswith((".", "_")) or d.startswith("H3StudioDebug")
+    def _is_sys(x):
+        return x.startswith((".", "_")) or x.startswith("H3StudioDebug")
     try:
-        names = [d for d in os.listdir(root)
-                 if os.path.isdir(os.path.join(root, d))
-                 and (include_sys or not _is_sys(d))]
+        all_dirs = [d for d in os.listdir(root)
+                    if os.path.isdir(os.path.join(root, d))]
     except Exception:
-        names = []
-    out = []
-    for d0 in names:
-        try:
-            # 扫出来的是**目录名**；改过名的工程目录名 ≠ 片名，翻回用户看到的名字
-            # （方案 G）。没登记过就说明没改过名，目录名就是片名。
-            nm = store.name_of_dir(d0) or d0
-            d = chain_dir(nm)
-            is_db = store.has_db(d)
-            ch = load_chain(nm)
-            order = [str(c) for c in (ch.get("order") or [])]
-            seg = len(order)
-            total_frames = 0
-            playable = 0
-            pending = False
-            w = h = 0
-            latest = 0.0
-            for cid in order:
-                m = load_clip(nm, cid)
-                if not m:
-                    continue
-                total_frames += int(m.get("frames") or 0)
-                if m.get("pending"):
-                    pending = True
-                fp = m.get("film")
-                if fp and os.path.isfile(fp):
-                    playable += 1
-                tp = (m.get("take_params") or {}).get(
-                    str(max(1, int(m.get("current_take") or 1)))) or {}
-                if not w and int(tp.get("w") or 0):
-                    w, h = int(tp["w"]), int(tp.get("h") or 0)
-                try:
-                    latest = max(latest, float(m.get("updated") or 0))
-                except Exception:
-                    pass
-            if seg == 0:
-                status = "empty"
-            elif playable == seg:
-                status = "film"
-            elif playable > 0:
-                status = "miss"
-            else:
-                status = "todo"
+        all_dirs = []
+    names = [d for d in all_dirs if include_sys or not _is_sys(d)]
+
+    key = bool(include_sys)
+    now = time.time()
+    with _HIST_ROWS_LOCK:
+        hit = _HIST_PAYLOAD.get("payload")
+        if (hit is not None and _HIST_PAYLOAD.get("key") == key
+                and now - (_HIST_PAYLOAD.get("at") or 0) < _HIST_PAYLOAD_TTL):
+            return hit
+        if not _HIST_ROWS:
+            _hist_load_disk()
+        out = []
+        dirty = False
+        for d0 in names:
             try:
-                created = os.path.getctime(d)
+                # 目录名 ≠ 片名（改过名的工程，方案 G），翻回用户看到的名字
+                nm = store.name_of_dir(d0) or d0
+                d = chain_dir(nm)
+                sig = _hist_sig(d)
+                ent = _HIST_ROWS.get(d0)
+                row = None
+                if ent is not None and ent.get("sig") == sig:
+                    row = ent.get("row")
+                if not isinstance(row, dict):
+                    row = None
+                    try:
+                        row = _hist_row_fast(d0, nm, d)
+                    except Exception:
+                        row = _hist_row_legacy(d0, nm, d)
+                    _HIST_ROWS[d0] = {"sig": sig, "row": row}
+                    dirty = True
+                elif row.get("name") != nm or row.get("dir") != d0:
+                    # 改过名：数字沿用缓存，名字/目录名按最新的来
+                    row = dict(row, name=nm, dir=d0)
+                    _HIST_ROWS[d0] = {"sig": sig, "row": row}
+                    dirty = True
+                out.append(row)
             except Exception:
-                created = 0
-            opened = latest or created
-            out.append({
-                "name": nm,
-                "dir": d0,
-                "segCount": seg,
-                "totalFrames": total_frames,
-                "w": w,
-                "h": h,
-                "status": status,
-                "pending": pending,
-                "playable": playable,
-                "backend": "db" if is_db else "json",
-                "createdAt": round(created, 2),
-                "openedAt": round(opened, 2),
-                "sizeMB": _dir_size_mb(d),
-            })
-        except Exception:
-            continue
+                continue
+        # 已经不在盘上的工程：缓存一起清掉，免得索引文件越滚越大
+        keep = set(all_dirs)
+        for k in [k for k in list(_HIST_ROWS.keys()) if k not in keep]:
+            _HIST_ROWS.pop(k, None)
+            dirty = True
+
     out.sort(key=lambda x: x.get("openedAt") or 0, reverse=True)
-    return {"projects": out, "count": len(out)}
+    payload = {"projects": out, "count": len(out)}
+    if dirty:
+        _hist_save_disk()
+    _HIST_PAYLOAD.update({"at": time.time(), "key": key, "payload": payload})
+    return payload
 
 
 def history_bundle(name):
