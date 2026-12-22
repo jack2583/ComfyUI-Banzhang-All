@@ -9,8 +9,8 @@
  * （gcast-slot / gcast-media / gcast-thumb / gcast-cap …），
  * 两个节点的槽位因此完全一致，不会各自漂移。
  *
- * 输出 H3_REFS 接导演台的 refs 输入；接线槽位覆盖面板同编号素材，
- * 空槽位由面板兜底。一个媒体架可以喂多个导演台。素材仍走文件管道
+ * 输出 H3_REFS 接导演台的 refs 输入；空槽保留原编号，不回填。
+ * 一个媒体架可以喂多个导演台。素材仍走文件管道
  * （/upload/image → input/cglide/），导演台侧的修剪/抽帧/色度探针
  * 全部照常工作。
  *
@@ -41,6 +41,33 @@ import { installRefs } from "./csglide_rack_refs.js";
 import { installVacate } from "./csglide_rack_vacate.js";
 import { castProject, emitRackChange, BZ_BAG_VERSION } from "./bz_rack.js";
 
+function audioHeader(ui) {
+  const row = el("div", "gcast-label");
+  Object.assign(row.style, { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "6px" });
+  const title = el("span", "gmr-ref-title", "参考音频");
+  const chip = el("label", "gmr-chip");
+  chip.title = "本架所有分段共用。每条从修剪起点截取，不足则跳过。0 不限制，不改原文件。";
+  chip.style.letterSpacing = "normal";
+  const input = el("input", "gmr-num");
+  Object.assign(input, { type: "number", min: "0", step: "0.1", value: "0" });
+  input.setAttribute("aria-label", "参考音频截取时长（秒）");
+  input.style.width = "44px";
+  input.oninput = () => {
+    const seconds = Math.max(0, input.valueAsNumber || 0);
+    if (seconds === ui.st.ref_audio_seconds) return;
+    ui.st.ref_audio_seconds = seconds;
+    ui.node.properties.gmr_ref_audio_seconds = seconds;
+    ui.commit();
+  };
+  input.onblur = () => { input.value = String(ui.st.ref_audio_seconds); };
+  ui.refSecondsIn = input;
+  chip.append(el("span", "gmr-chiplab", "截取时长"), input, el("span", "gmr-chiplab", "秒"));
+  const hint = el("span", "gmr-chiplab", "0 不限，短于设定值跳过");
+  hint.style.letterSpacing = "normal";
+  row.append(title, chip, hint);
+  return row;
+}
+
 function buildUI(node) {
   /* 共享 bag：本文件与所有分区都通过它拿同一份东西。可变状态（ui.st）在两边
      都是同一个对象，不会各存一份。 */
@@ -48,18 +75,22 @@ function buildUI(node) {
   ui.root = el("div", "gcast gmr");
   ui.st = {
     slots: { images: [], videos: [], audios: [] }, fps: 0, audio_out: 0,
-    segs: {}, cur: "",
+    segs: {}, cur: "", ref_audio_seconds: 0,
     /* 全片共用：true = 8 段同一副架面，切段不换素材（20261022） */
     shared: false,
   };
   let dataWidget = null;
 
-  /* 瞬态提示。凡是「本该有反应却没有」的路径都要在这里发声：拖入被拒、
-     上传失败、超限。toastEl 懒建（首次提示才插 DOM），3.6s 后自行淡出。 */
   let toastEl = null, toastTimer = 0;
-  /* ms：可选的停留时长。「按提示词排序」这类诊断文本较长，3.6s 读不完，
-     传 9000；不传仍按默认 3.6s。 */
+  const consoleBar = el("div", "gmr-console");
+  const consoleMsg = el("span", "gmr-c-msg", "就绪 · 拖入图片/视频/音频自动落槽（按住 Shift 拖到单格可替换）");
+  consoleBar.append(el("span", "gmr-c-pfx", ">_"), consoleMsg);
+  ui.setConsole = (msg, bad = false) => {
+    consoleMsg.textContent = msg || "就绪";
+    consoleBar.classList.toggle("is-bad", !!bad);
+  };
   ui.toast = (msg, bad, ms) => {
+    ui.setConsole(msg, bad);
     if (!toastEl) { toastEl = el("div", "gmr-toast"); ui.root.append(toastEl); }
     toastEl.textContent = msg;
     toastEl.classList.toggle("bad", !!bad);
@@ -68,52 +99,16 @@ function buildUI(node) {
     toastTimer = setTimeout(() => toastEl.classList.remove("on"), ms > 0 ? ms : 3600);
   };
 
-  /* 同名但内容不同时问用户（20261112 根因修复）：替换现有 / 作为新素材 / 取消。
-     复用导演台冲突清单同一套 gcast-modal 样式（injectRackCSS 已注入 CAST_CSS，
-     媒体架单独在画布上也有样式）。默认焦点给「作为新素材」这个安全项 ——
-     替换会顶掉旧图，不能让用户一不留神回车就丢图。 */
-  function askAssetConflict(name) {
-    return new Promise((resolve) => {
-      const wrap = el("div", "gcast-modal");
-      const sheet = el("div", "gcast-sheet");
-      sheet.append(el("h3", null, `「${name}」已存在，但内容不一样`));
-      const body = el("div", "body");
-      body.append(el("div", "hint",
-        "替换会顶掉旧图（引用它的格子一起换新）；作为新素材加入则两张并存、互不覆盖。"));
-      const foot = el("div", "foot");
-      const cancel = el("button", "gcast-btn ghost", "取消");
-      const asNew = el("button", "gcast-btn ghost", "作为新素材加入");
-      const replace = el("button", "gcast-btn", "替换现有图");
-      foot.append(cancel, asNew, replace);
-      sheet.append(body, foot);
-      wrap.append(sheet);
-      const close = () => wrap.remove();
-      cancel.onclick = () => { close(); resolve(null); };
-      asNew.onclick = () => { close(); resolve("new"); };
-      replace.onclick = () => { close(); resolve("replace"); };
-      wrap.addEventListener("pointerdown", (ev) => {
-        if (ev.target === wrap) { close(); resolve(null); }
-      });
-      document.body.append(wrap);
-      asNew.focus();
-    });
-  }
-
   /* 上传失败要把原因说出来。超限时后端返回 413（--max-upload-size，默认
-     100 MB），此前这里直接 throw 而无人接住，界面看上去就是「拖进去没反应」。 */
+     100 MB），此前这里直接 throw 而无人接住，界面看上去就是「拖进去没反应」。
+     同名素材默认直接按同名替换（resolve="replace"），不弹确认框打断导入流。 */
   ui.uploadOrToast = async (file) => {
     try {
       /* 落哪个目录由 assetDirFor 定（csglide_rack_asset.js）：本工程有槽位在用
-         同名素材 → 它正在用的那个目录；否则 → 本工程子目录 cglide/<片名>/。
-         同名冲突不再盲目覆盖：先 auto 探一次，conflict 就问用户，再按选择落盘。 */
+         同名素材 → 它正在用的那个目录；否则 → 本工程子目录 cglide/<片名>/。 */
       const p = castProject(ui.node);
       const sub = assetDirFor(ui.st, p && p.name, file.name);
-      let r = await uploadAsset(file, sub, "auto");
-      if (r.status === "conflict") {
-        const choice = await askAssetConflict(file.name);
-        if (!choice) return null;   // 取消：不落盘、不动槽位
-        r = await uploadAsset(file, sub, choice);
-      }
+      const r = await uploadAsset(file, sub, "replace");
       return r.path;
     } catch (e) {
       const m = String((e && e.message) || e);
@@ -181,6 +176,7 @@ function buildUI(node) {
   ui.commit = () => {
     ui.fixAudioOut?.();
     if (batchDepth > 0) { commitPending = true; return; }   // 批量中：只记一笔
+    ui.paintAudioMarks?.();
     /* 改动**即时**落进当前段的记忆（segs[cur]）。只靠切段那一刻才存
        （switchSeg 里的 ui.st.segs[cur] = snapshot()）会漏掉最后一次改动：
        摆完图直接点「全部渲染」或刷新页面，那一版素材就根本没进 segs，
@@ -248,9 +244,32 @@ function buildUI(node) {
   installDrop(ui);       // 节点级拖入（用到上面两块的漏斗）
   installSeg(ui);        // → ui.load / ui.switchSeg / ui.syncSegChip
 
-  ui.root.append(ui.bar, ui.imgBox,
-                 el("div", "gcast-label", "参考视频"), ui.vidGrid,
-                 el("div", "gcast-label", "参考音频"), ui.audGrid);
+  /* 装配方案 A 三区白瓷卡片容器：保持每个 grid 前紧邻 .gcast-label，
+     确保 csglide_rack_refs.js 的 markLabel 100% 兼容。 */
+  ui.imgBox.classList.add("gmr-sec");
+  ui.imgBox.dataset.sec = "images";
+
+  const vidBox = el("div", "gmr-sec");
+  vidBox.dataset.sec = "videos";
+  vidBox.append(el("div", "gcast-label", "参考视频"), ui.vidGrid);
+
+  const audBox = el("div", "gmr-sec");
+  audBox.dataset.sec = "audios";
+  audBox.append(audioHeader(ui), ui.audGrid);
+
+  const body = el("div", "gmr-body");
+  body.append(ui.imgBox, vidBox, audBox);
+
+  ui.redrawWaves = () => {
+    ui.root.querySelectorAll(".gcast-wave").forEach((cv) => {
+      try { cv.__gmrRedraw?.(); } catch (_) {}
+    });
+  };
+
+  ui.root.append(ui.bar, body, consoleBar);
+
+  /* 恢复持久化主题（默认白瓷） */
+  ui.applyTheme?.(node.properties?.gmr_theme === "dark" ? "dark" : "light");
 
   /* 「本段文案引用了哪几格」的亮/灰（20261023）。必须排在 root.append **之后**：
      它要在三个网格各自的标题上补"· 本段用 N"，而标题是 grid 的前一个兄弟节点
@@ -300,7 +319,16 @@ function buildUI(node) {
     vacate: ui.vacate,
     vacateUndo: ui.vacateUndo,
     vacateAuto: ui.vacateAuto,
-    destroy() { ui.cancelPaint(); ui.destroySegPoll(); ui.destroyRefs?.(); },
+    applyTheme: ui.applyTheme,
+    destroy() {
+      clearTimeout(toastTimer); toastTimer = 0;
+      ui.cancelPaint();
+      ui.destroyBar?.();
+      ui.destroyImages?.();
+      ui.destroyCards?.();
+      ui.destroySegPoll();
+      ui.destroyRefs?.();
+    },
   };
 }
 
@@ -423,9 +451,27 @@ app.registerExtension({
       });
 
       ui.load(data ? data.value : "");
-      /* 唯一的尺寸写入口：初始 620×560，之后全归用户拖拽。
-         不按 DOM 内容撑高，图片多时靠面板内滚动看全部。 */
-      this.setSize?.([MIN_W, MIN_H]);
+      const savedW = Number(this.properties?.gmr_w);
+      const initW = Number.isFinite(savedW) && savedW >= 420 ? savedW : MIN_W;
+      this.setSize?.([initW, MIN_H]);
+      return r;
+    };
+
+    /* 宽度真值护栏（AGENTS.md 铁律）：用户拖边角记真值，Vue 覆盖 / Alt 复制自动拉回 */
+    const onResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function (size) {
+      const r = onResize?.apply(this, arguments);
+      if (!size || this.flags?.collapsed || this._bz_fixingW) return r;
+      if (app.canvas && app.canvas.resizing_node === this) {
+        if (!this.properties) this.properties = {};
+        if (size[0] >= 420) this.properties.gmr_w = Math.round(size[0]);
+      } else {
+        const wantW = Number(this.properties?.gmr_w);
+        if (Number.isFinite(wantW) && wantW >= 420 && Math.abs(size[0] - wantW) > 6) {
+          this._bz_fixingW = true;
+          try { this.setSize([wantW, size[1]]); } finally { this._bz_fixingW = false; }
+        }
+      }
       return r;
     };
 
@@ -433,6 +479,9 @@ app.registerExtension({
     nodeType.prototype.onConfigure = function (info) {
       const r = onConfigure?.apply(this, arguments);
       const data = this.widgets?.find((w) => w.name === "rack_data");
+      if (this.gmr) {
+        this.gmr.applyTheme?.(this.properties?.gmr_theme === "dark" ? "dark" : "light");
+      }
       if (this.gmr && data) {
         this.gmr.load(data.value);
         const nid = this.id;
@@ -448,6 +497,14 @@ app.registerExtension({
         }, 0);
       }
       return r;
+    };
+
+    const onRemoved = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+      /* 切工作流标签页 / 删除节点时卸载全部事件监听、store 订阅与定时重绘，
+         彻底杜绝旧标签页僵尸媒体架残留内存并串扰新标签页。 */
+      try { this.gmr?.destroy?.(); } catch (_) {}
+      return onRemoved?.apply(this, arguments);
     };
   },
 });

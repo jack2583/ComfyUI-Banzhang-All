@@ -66,8 +66,10 @@ function legacyModelNotes(node) {
 export function migrateWidgetValues(node, info) {
     const old = info && info.widgets_values;
     if (!Array.isArray(old)) return [];
-    // 已经是新布局也要查一下老 ⚡ 模型标签（值可能随工程一起存下来了）。
-    if (old.length === NEW_NAMES.length) return legacyModelNotes(node);
+    // 5 项新布局或曾含去拖影的 6/7 项布局：前 5 项位置完全一致，直接沿用并检查老 ⚡ 模型标签。
+    if (old.length === NEW_NAMES.length || old.length === 6 || old.length === 7) {
+        return legacyModelNotes(node);
+    }
     const layout = LAYOUTS[old.length];
     if (!layout) {
         return [`识别不了的 widgets_values 长度 ${old.length}，`
@@ -79,7 +81,12 @@ export function migrateWidgetValues(node, info) {
     // configure() 已经把旧值按位置塞进了新控件（9 项布局下「每块帧数」会读到
     // 1280、「重叠帧数」读到 704）。map 没覆盖的那几项必须先清回默认，否则
     // 「老工程没有时间分块控件」会被误当成用户手填了 1280 帧。
-    const FALLBACK = { "放大倍数": 2.0, "显存预设": "24 GB", "每块帧数": 73, "重叠帧数": 22 };
+    const FALLBACK = {
+        "放大倍数": 2.0,
+        "显存预设": "24 GB",
+        "每块帧数": 73,
+        "重叠帧数": 22,
+    };
     for (const [name, value] of Object.entries(FALLBACK)) setValue(node, name, value);
     for (const [name, idx] of Object.entries(layout.map)) setValue(node, name, old[idx]);
 

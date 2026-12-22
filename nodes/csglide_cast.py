@@ -1060,7 +1060,10 @@ def _load_video_frames(ref, start, end, max_frames, scale_to_canvas=False, size_
         raise RuntimeError("H3 Studio: PyAV is required to read reference videos.")
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: video not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到参考视频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架重新拖入你的视频或清空该槽位。" % ref
+        )
 
     slack = 0.75                      # seconds decoded past the out point
 
@@ -1179,7 +1182,10 @@ def _load_video_tail(ref, n, start_hint=0.0):
         raise RuntimeError("H3 Studio: PyAV is required to read reference videos.")
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: video not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到续接/参考视频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架或导演台重新选择本地视频。" % ref
+        )
 
     keep = deque(maxlen=max(1, int(n)))
     total = 0
@@ -1261,7 +1267,10 @@ def _load_audio(ref, start, end, max_seconds=None):
     """
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: audio not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到参考音频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架重新拖入你的音频或清空该槽位。" % ref
+        )
 
     start = max(0.0, float(start or 0.0))
     # 本条参考的结束时刻：显式窗口优先，窗口没封口时用 max_seconds 兜底。
@@ -5073,8 +5082,36 @@ def _audio_driver_stamp(raw):
 def first_stage_external_inputs(class_type, inputs, name, cid):
     """补齐中央库和素材中影响一采、但不直接出现在画布上的输入。"""
     if class_type == "CSGlideH3MediaRackCS" and isinstance(inputs.get("rack_data"), str):
-        from .csglide_media_rack import CSGlideH3MediaRack
-        return CSGlideH3MediaRack.IS_CHANGED(inputs["rack_data"])
+        from .csglide_media_rack import CSGlideH3MediaRack, parse_rack_data
+        raw_rack = inputs["rack_data"]
+        # 仅保留当前段实际参与执行的白名单字段，剥离全片 segs/cur/chain 等缓存，
+        # 避免多段运行或切段后关闭一采开二采误报「#257 一采上游输入已变化」。
+        inputs["rack_data"] = parse_rack_data(raw_rack)
+        return CSGlideH3MediaRack.IS_CHANGED(raw_rack)
+    if class_type == "CSGlideDeskCS" and isinstance(inputs.get("desk_data"), str):
+        # 仅保留当前段实际影响输出文本的字段，剥离其他段 segs 与前端元数据。
+        if inputs.get("外接提示词") is not None:
+            inputs["desk_data"] = {"external": True}
+        else:
+            try:
+                st = json.loads(inputs["desk_data"] or "{}")
+            except Exception:
+                st = {}
+            if not isinstance(st, dict):
+                st = {}
+            segs = st.get("segs") if isinstance(st.get("segs"), dict) else {}
+            eff_cid = (st.get("chain") or {}).get("clip") or cid or ""
+            seg_present = bool(eff_cid) and eff_cid in segs
+            seg_text = str(segs.get(eff_cid) or "") if seg_present else ""
+            pending = str(st.get("pending_seg") or "") if (not seg_present and not seg_text) else ""
+            inputs["desk_data"] = {
+                "global": str(st.get("global") or ""),
+                "seg": seg_text,
+                "seg_present": seg_present,
+                "pending_seg": pending,
+                "alias": st.get("alias"),
+            }
+        return None
     if class_type not in ("CSGlideCastCS", "CSGlideCastLegacyCS"):
         return None
     from .. import csglide_chain as chain

@@ -19,6 +19,20 @@ import { aliasInput, setAutoAlias } from "./csglide_rack_alias.js";
 
 const previewSession = Math.random().toString(36).slice(2);
 let previewRevision = 0;
+const rackVersions = new WeakMap();
+
+// 取帧和手动上传都可能原址覆盖。两块面板共用版本，只在文件写入时更新。
+export function refreshImagePreview(node, file) {
+  if (!file) return;
+  if (!rackVersions.has(node)) rackVersions.set(node, new Map());
+  rackVersions.get(node).set(file, previewSession + "-" + (++previewRevision));
+}
+
+export function imagePreviewURL(node, file, size) {
+  const version = rackVersions.get(node)?.get(file);
+  const url = viewURL(file, size);
+  return version ? url + "&v=" + version : url;
+}
 
 export function installImages(ui) {
   const imgGrid = el("div", "gcast-grid img");
@@ -26,12 +40,6 @@ export function installImages(ui) {
   const imgBox = el("div", "gcast-imgbox");
   imgBox.append(el("div", "gcast-label", "参考图片"), imgGrid);
   let dragImageIndex = null;
-  const previewVersions = new Map();
-
-  function previewURL(file, size, version) {
-    const url = viewURL(file, size);
-    return version ? url + "&v=" + version : url;
-  }
 
   ui.imgGrid = imgGrid;
   ui.imgBox = imgBox;
@@ -59,7 +67,7 @@ export function installImages(ui) {
     while (prefetchActive < PREFETCH_MAX && prefetchQueue.length) {
       const f = prefetchQueue.shift();
       let url;
-      try { url = previewURL(f, THUMB_SIZE, previewVersions.get(f)); } catch (_) { continue; }
+      try { url = imagePreviewURL(ui.node, f, THUMB_SIZE); } catch (_) { continue; }
       prefetchActive++;
       const im = new Image();
       const done = () => {
@@ -107,17 +115,35 @@ export function installImages(ui) {
       ui.toast(`切段中：「${label}」没有放进 ${ownerCur || "原段"}，请重新导入`, true);
       return;
     }
-    ui.clearSlot(slot);
-    slot.file = ref;
-    setAutoAlias(slot, ref);            // 文件名主干即别名，剧本里直接写它
+    /* 上传 await 期间，并发的排序/清尾/再次拖入可能把预占的空壳 slot 弹出数组；
+       若仍往游离对象里写 file，界面和后续排序都看不到这张图。发现脱离时自动挂回数组。 */
+    const arr = ownerSlots.images;
+    let curIdx = slot ? arr.indexOf(slot) : -1;
+    let targetSlot = slot;
+    if (curIdx < 0) {
+      if (index >= 0 && index < arr.length && !(arr[index] && arr[index].file)) {
+        targetSlot = arr[index] || (arr[index] = {});
+        curIdx = index;
+      } else if (arr.length < MAX_SLOTS) {
+        targetSlot = targetSlot || {};
+        arr.push(targetSlot);
+        curIdx = arr.length - 1;
+      } else {
+        ui.toast(`图片槽位已达上限 ${MAX_SLOTS} 个，请先清理再导入`, true);
+        return;
+      }
+    }
+    ui.clearSlot(targetSlot);
+    targetSlot.file = ref;
+    setAutoAlias(targetSlot, ref);            // 文件名主干即别名，剧本里直接写它
     /* Chromium 会在同页面内按 URL 复用图片，重建 <img> 也可能不发请求。
        按素材路径更新预览地址，同架引用该文件的卡片一起读新图。 */
-    previewVersions.set(ref, previewSession + "-" + (++previewRevision));
+    refreshImagePreview(ui.node, ref);
     renderImages(); ui.commit();
     /* 诊断：放图要能当场看出「进了哪一段的第几格」。三段摆完若仍然串台，
        靠这一行就能分清是"根本没放进去"还是"放进了错的段"（20261012）。 */
     console.log("[联动] 媒体架 放图: 段=" + (ui.st.cur || "(未认段)")
-      + " 第" + (index + 1) + "格 = " + ref);
+      + " 第" + (curIdx + 1) + "格 = " + ref);
   }
 
   /* 追加到末尾（20261020 落格语义的默认落点）。挂到 ui 上给卡片 drop 与节点
@@ -129,13 +155,19 @@ export function installImages(ui) {
       ui.toast(`图片槽位已达上限 ${MAX_SLOTS} 个，请先清理再导入`, true);
       return null;
     }
-    arr.push({});
+    const stub = {};
+    arr.push(stub);
     const at = arr.length - 1;
     await assignImage(at, src);
     /* assignImage 中途退出（可疑格式 / 上传失败）会把刚 push 的空壳留在末尾，
-       显示成一个多余的空格位。收掉，别留假槽位。 */
-    if (!arr[at].file) { arr.pop(); renderImages(); ui.commit(); return null; }
-    return at;
+       显示成一个多余的空格位。按对象身份定位，避免数组中途收缩时误删别人或越界。 */
+    const pos = arr.indexOf(stub);
+    if (!stub.file) {
+      if (pos >= 0 && pos === arr.length - 1) arr.pop();
+      renderImages(); ui.commit();
+      return null;
+    }
+    return pos >= 0 ? pos : at;
   }
   ui.appendImage = appendImage;
 
@@ -200,7 +232,7 @@ export function installImages(ui) {
   const imgCardCache = new Map();
   let imgCacheCur = null;
 
-  function buildCard(i, slot, arr, version) {
+  function buildCard(i, slot, arr) {
       const card = el("div", "gcast-slot" + (slot.file ? " filled" : ""));
       /* 槽号挂在卡片上给「被本段文案引用没引用」的亮/灰走（csglide_rack_refs.js 的
          paintGrid）：它遍历 DOM 的孩子，必须能问出这一张是第几格。不按 DOM
@@ -220,7 +252,7 @@ export function installImages(ui) {
         const img = el("img");
         /* 真实地址放 data-src，**不直接给 src** —— 由 observeThumb 在进视口时
            才装载、离开视口时卸掉。理由见 observeThumb。 */
-        img.dataset.src = previewURL(slot.file, THUMB_SIZE, version);
+        img.dataset.src = imagePreviewURL(ui.node, slot.file, THUMB_SIZE);
         img.decoding = "async";    /* 解码不卡主线程 */
         img.draggable = false;      /* 保留卡片自身的拖拽换位 */
         /* 两级兜底：① 缩略图出不来（PIL 打不开这种格式）→ 退回原图再试一次；
@@ -231,7 +263,7 @@ export function installImages(ui) {
         img.onerror = () => {
           if (!fellBack) {
             fellBack = true;
-            img.dataset.src = previewURL(slot.file, undefined, version);
+            img.dataset.src = imagePreviewURL(ui.node, slot.file);
             img.src = img.dataset.src;
             return;
           }
@@ -314,8 +346,15 @@ export function installImages(ui) {
         e.preventDefault(); e.stopPropagation();
         card.classList.remove("gcast-reorder-drop");
         const arr = ui.st.slots.images;
-        const t = arr[dragImageIndex]; arr[dragImageIndex] = arr[i]; arr[i] = t;
+        const from = dragImageIndex;
         dragImageIndex = null;
+        if (from < 0 || from >= arr.length || i < 0 || i >= arr.length) {
+          renderImages();
+          return;
+        }
+        const t = arr[from] || {};
+        arr[from] = arr[i] || {};
+        arr[i] = t;
         renderImages(); ui.commit();
       });
       /* 外部文件的落点（20261020）：默认追加到末尾，按住 Shift/Ctrl 才是替换这一格。
@@ -419,9 +458,11 @@ export function installImages(ui) {
        这里（20261012「全部渲染跑到第 2 段就中断」的根因）。 */
     /* 本轮新挂的 img 收集区：写入阶段只插 DOM，几何测量统一挪到循环外 */
     const freshImgs = [];
-    arr.forEach((slot, i) => {
+    for (let i = 0; i < arr.length; i++) {
+      let slot = arr[i];
+      if (!slot || typeof slot !== "object") { slot = {}; arr[i] = slot; }
       const file = slot.file || "";
-      const version = previewVersions.get(file);
+      const version = rackVersions.get(ui.node)?.get(file);
       let hit = imgCardCache.get(i);
       /* 除「段身份变了整池作废」外，再校验 slot 对象身份。存在「cur 不变、
          st.slots 被 load(revive) 整体换成新数组/新对象」的路径（复制段后的事件
@@ -431,7 +472,7 @@ export function installImages(ui) {
       let isNew = false;
       if (!hit || hit.file !== file || hit.slot !== slot || hit.version !== version) {
         if (hit && hit.card.parentNode) { unwatchThumb(hit.card); hit.card.remove(); }
-        hit = { file, slot, version, card: buildCard(i, slot, arr, version) };
+        hit = { file, slot, version, card: buildCard(i, slot, arr) };
         imgCardCache.set(i, hit);
         isNew = true;
       }
@@ -448,7 +489,7 @@ export function installImages(ui) {
       if (isNew) {
         for (const im of card.querySelectorAll("img")) freshImgs.push(im);
       }
-    });
+    }
     /* 槽位收缩：多余的旧卡带走（addtile 也在这轮被顺带顶掉，下面重建） */
     for (const k of Array.from(imgCardCache.keys())) {
       if (k >= arr.length) {
@@ -480,4 +521,10 @@ export function installImages(ui) {
        不补的话「摆好图 → 文案写 @图片3 → 第 3 格亮」在第一次重渲后就断了。 */
     if (ui.paintRefMarks) ui.paintRefMarks();
   }
+
+  ui.destroyImages = () => {
+    if (thumbObs) { try { thumbObs.disconnect(); } catch (_) {} thumbObs = null; }
+    prefetchQueue.length = 0;
+    imgCardCache.clear();
+  };
 }
