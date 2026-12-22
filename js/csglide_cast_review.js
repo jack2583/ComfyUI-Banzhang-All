@@ -469,7 +469,6 @@ export function installReview(ui) {
       if (!sourceRes.ok || !source.ok || !source.path || !source.frames || !source.clips) {
         throw new Error(source.message || "整片尚未拼好");
       }
-      }
       const wholeClips = Number(source.clips) || 0;
       const whole = source.path;
       const pm = whole.match(/^(.*)[\\/]([^\\/]+)$/);
