@@ -27,30 +27,34 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 
 ## UI Preview
 
-**H3 Director Studio**: multi-segment continuation, final-film monitor, timeline and parameters in one place.
+**H3 Director Studio + Desk + Media Rack**: multi-segment continuation, final-film monitor, script editing and reference asset management in one workflow.
 
-<a href="assets/director-studio.jpg"><img src="assets/director-studio.jpg" width="560" alt="H3 Director Studio"></a>
+<a href="assets/three-panels.png"><img src="assets/three-panels.png" width="560" alt="H3 Director Studio, Desk and Media Rack"></a>
 
-**H3 Desk + Media Rack**: segmented script editing and reference asset management.
+**Tela three-pass engine**: a compact control room for model and LoRA assets, sampling, Sigmas, VRAM budget and live render status.
 
-<a href="assets/desk-media-rack.png"><img src="assets/desk-media-rack.png" width="560" alt="H3 Desk & Media Rack"></a>
+<a href="assets/tela-engine.png"><img src="assets/tela-engine.png" width="560" alt="Tela three-pass engine"></a>
 
-**Music-video production**: 4-segment continuation with audio waveform alignment, beat-based shot planning and per-segment preview.
+**Omni Model Loader**: UNet, CLIP, video VAE and audio VAE loading in one node, with automatic compatibility routing.
 
-<a href="assets/mv-studio.png"><img src="assets/mv-studio.png" width="560" alt="MV production"></a>
+<a href="assets/omni-model-loader.png"><img src="assets/omni-model-loader.png" width="560" alt="Omni Model Loader"></a>
 
-**Image-driven generation**: multi-image references flow through Director Studio to drive H3 video output.
+**Banzhang video loader**: video preview with frame-accurate scrubbing, audio waveform, resolution/bitrate readout and 17n+5 grid alignment.
 
-<a href="assets/image-driven.jpg"><img src="assets/image-driven.jpg" width="560" alt="Image-driven generation"></a>
+<a href="assets/video-loader.png"><img src="assets/video-loader.png" width="560" alt="Banzhang video loader"></a>
 
-**Seamless multi-segment continuation**: timeline-aligned chaining with per-segment parameters and one-click full-film render.
+**H3 multi-character swap**: SAM3 tracking with per-character red/blue/green masks, ID binding, single-person or multi-person output and audio-driven mode.
 
-<a href="assets/seamless-continuation.jpg"><img src="assets/seamless-continuation.jpg" width="560" alt="Seamless multi-segment continuation"></a>
+<a href="assets/h3-character-swap.png"><img src="assets/h3-character-swap.png" width="560" alt="H3 multi-character swap"></a>
+
+**Video Combine + Cinema Grader**: real-time WebGL2 color grading with film presets, 3D LUTs and live tone/color adjustments.
+
+<a href="assets/video-combine-grader.png"><img src="assets/video-combine-grader.png" width="560" alt="Video Combine cinema grader"></a>
 
 ## External Components & Licenses
 
 - **Model mirrors**: the author keeps all models required by this pack in one place, ready to download:
-  - Quark: [https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC](https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC) (extraction code: zQRC).
+  - Quark: [https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu](https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu) (extraction code: KeEu).
   - Baidu: [https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666](https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666) (extraction code: 6666).
 - **ComfyUI-H3-Motion-Context** (GPLv3): Director Studio's latent-continuation math, tensor slicing and grid checks depend on it. A copy ships in `_h3mc/` under its own `LICENSE`; replace it with an upstream update if needed.
 - **MiniMax H3 model weights** (MiniMax H3 Community License, with territory and revenue restrictions), **NVIDIA VFX / DLSS / Topaz proprietary engines and binaries**, and **fonts** are not distributed with this repository; obtain them under their own licenses. Related nodes stay inactive without those engines.
@@ -76,6 +80,57 @@ Note: model weights carry their own license — the MiniMax H3 Community License
 Three ready-to-use workflows live in [`workflows/`](workflows/) — download a JSON and drag it into ComfyUI: a standard three-pass flow, a Tela three-pass engine flow, and an ACE Music one-click flow.
 
 ## Changelog
+
+### v2.2.8 — 2026-12-24
+
+- Rebuilt: **Banzhang video loader (BZ_RippleClip)** — dual-theme white-porcelain / dark-room layout, fast keyframe thumbnail seeking, streaming waveform decoding and isolated thread pools with generation-cancel tokens to fix timeouts on long videos.
+- Changed: **removed the built-in default shot prompt** from Director Studio — scenes with no prompt now send 0 words instead of injecting demo text.
+- Added: 3 node screenshots (video loader, H3 multi-character swap, video combine cinema grader) and 2 workflows (character swap, moss text-to-image).
+
+### v2.2.7 — 2026-12-23
+
+- New: **imported videos go straight to pass 2 / pass 3 / upscale** — external videos dropped onto the timeline now decode their own VAE + audio VAE latents on demand, with cached content fingerprints, so no first-pass archive is required; re-running pass 1 still checks strictly.
+- Updated: **standard three-pass workflow** to the 1222 version.
+
+### v2.2.6 — 2026-12-22
+
+- Fixed: **cross-project prompt leakage** — switching projects no longer carries over the previous script; compile payload and one-pass fingerprint now use only current-segment fields.
+- Updated: **H3 Ultimate Upscale Pro** — rebalanced panel layout and removed the de-smear option and model selector from both Pro and legacy upscale nodes.
+- Added: **Desk clear-script button** — top bar clears the current segment prompt and global tone after a 3-second confirmation.
+- Fixed: **multi-segment playback** — whole-film prewarm now works from background threads, with atomic preview replacement and copy-on-write fallback on Windows.
+- Fixed: **concurrent render crash** — atomic video archiving prevents PyAV crashes when several stages write the same MP4; frontend no longer hangs on lost backend connections.
+
+### v2.2.5 — 2026-12-21
+
+- New: **per-stage live film collection** — each finished segment is archived to the timeline and monitor immediately, with the stage indicator updating live.
+- Fixed: **Upscale Pro stage orchestration** — disabling pass 1 while enabling pass 2/3 no longer fails archive-stage resolution; `BanZhang_MMH3_UpscalePro` is now recognized by decode and ticket logic.
+- Updated: **README UI previews** — added Tela engine, Omni Model Loader and a combined Director Studio / Desk / Media Rack screenshot; removed five outdated preview images.
+
+### v2.2.4 — 2026-12-21
+
+- New: **RTX multi-stage refinement** — 1–3 GPU stages with VRAM-aware loading, parallel streaming and H.264 preview output.
+- New: **H3 Ultimate Upscale Pro** — combines custom Sigmas, upscale parameters and rendering in one node; fixes temporal-core and denoise handling issues.
+- New: **Omni Model Loader** — UNet, CLIP, video/audio VAE and checkpoint loaders in one node.
+- New: **WebGL2 video color grader** — real-time preview, 3D LUTs, film grain and backend color rendering.
+- Updated: **Director Studio, Desk, Media Rack and Tail Ref** with white/dark themes, layout fixes and performance improvements.
+- Improved: **Tela v0.5.25** — native two-stage latent upscale, continuation bridges, auto memory release, cache/seed fixes and engine preflight checks.
+- Fixed: **project isolation**, cross-project preview leftovers, queue bypass handling and global `dmad_renoise` sampler registration.
+- Updated: standard three-pass and Tela workflows to the 1221 versions.
+
+### v2.2.3 — 2026-12-18
+
+- New: **Tela live sampling preview** — Director Studio now shows real-time Tela preview frames while keeping console output and logs clean.
+- Improved: **automatic full-film push** carries the main-render elapsed time into the downstream video-merge node.
+- Updated: **Media Rack** reference states, independent reference-audio trim duration and versioned same-name previews.
+- Fixed: **Tail Ref** stale restore records after script edits or manual image replacement; opening-composition slot conflicts now respect the 9-image limit.
+- Updated: the Quark model-mirror link.
+
+### 2026-12-15
+
+- New: **H3 acceleration profiles** — persists per-GPU / precision / 8K-sequence-bucket benchmark results so restarts and prompt tweaks no longer re-run online trials.
+- New: **diffusion step cache** — skips safe intermediate steps only when global, per-frame and local feature differences stay within limits; falls back to a full run for fast motion.
+- New: **temporal core** — H3 17n+5 grid math, latent motion scoring with adaptive 1x–4x chunking and norm-preserving latent unsharp mask.
+- New: **Tela optimizer strategies** (auto / smart / speed / VRAM) and updated acceleration, VAE decode, upscale and media-rack front-ends.
 
 ### 2026-12-13
 
@@ -220,30 +275,34 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 
 ## 界面预览
 
-**H3 导演台**：多段续写、成片监视、时间轴与参数集中在一处。
+**H3 导演台 ＋ 文案台 ＋ 媒体架**：多段续写、成片监视、分段文案编辑与参考素材管理在同一条工作流里。
 
-<a href="assets/director-studio.jpg"><img src="assets/director-studio.jpg" width="560" alt="H3 导演台"></a>
+<a href="assets/three-panels.png"><img src="assets/three-panels.png" width="560" alt="H3 导演台、文案台与媒体架"></a>
 
-**H3 文案台 ＋ H3 媒体架**：分段文案编辑与参考素材管理。
+**Tela 三采引擎**：模型与 LoRA 资产、采样、Sigma 曲线、显存预算与实时渲染状态集中在一个紧凑面板。
 
-<a href="assets/desk-media-rack.png"><img src="assets/desk-media-rack.png" width="560" alt="H3 文案台与媒体架"></a>
+<a href="assets/tela-engine.png"><img src="assets/tela-engine.png" width="560" alt="Tela 三采引擎"></a>
 
-**MV 视频制作**：4 段续写配合音频波形，按节拍排片与逐段预览。
+**万能模型中枢**：UNet、CLIP、视频 VAE 与音频 VAE 四路加载集中在一个节点，并自动识别与路由。
 
-<a href="assets/mv-studio.png"><img src="assets/mv-studio.png" width="560" alt="MV 视频制作"></a>
+<a href="assets/omni-model-loader.png"><img src="assets/omni-model-loader.png" width="560" alt="万能模型中枢"></a>
 
-**图片驱动生成**：多张参考图经导演台驱动 H3 视频产出。
+**班长视频加载器**：逐帧拖动预览、音频波形、分辨率／帧率／时长读出与 17n+5 网格对齐提示。
 
-<a href="assets/image-driven.jpg"><img src="assets/image-driven.jpg" width="560" alt="图片驱动生成"></a>
+<a href="assets/video-loader.png"><img src="assets/video-loader.png" width="560" alt="班长视频加载器"></a>
 
-**多段无缝续接**：时间轴对齐续写，逐段参数独立，一键渲染全片。
+**H3 多角色替换**：SAM3 追踪与红／蓝／绿多角色遮罩，支持 ID 绑定、单人／多人输出与音频驱动模式。
 
-<a href="assets/seamless-continuation.jpg"><img src="assets/seamless-continuation.jpg" width="560" alt="多段无缝续接"></a>
+<a href="assets/h3-character-swap.png"><img src="assets/h3-character-swap.png" width="560" alt="H3 多角色替换"></a>
+
+**视频合并 ＋ 电影调色台**：WebGL2 实时调色，胶片预设、3D LUT 与曝光／色彩参数即时预览。
+
+<a href="assets/video-combine-grader.png"><img src="assets/video-combine-grader.png" width="560" alt="视频合并电影调色台"></a>
 
 ## 外部组件与许可说明
 
 - **模型网盘**：作者已把本插件所需的全部模型汇总在网盘，直接下载即可：
-  - 夸克：[https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC](https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC)（提取码 zQRC）。
+  - 夸克：[https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu](https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu)（提取码 KeEu）。
   - 百度：[https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666](https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666)（提取码 6666）。
 - **ComfyUI-H3-Motion-Context**（GPLv3）：导演台的潜空间续写算术、钉帧切片、栅格校对依赖它。仓库内 `_h3mc/` 已随包内置一份实现，遵循其自带 `LICENSE`；如需上游更新可自行替换。
 - **MiniMax H3 模型权重**（MiniMax H3 Community License，含地域与营收门槛限制）、**NVIDIA VFX / DLSS / Topaz 专有引擎与二进制**、**字体**：不随本仓库分发，需按各自许可自行获取；相关节点未装引擎时不会生效。
@@ -269,6 +328,57 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### v2.2.8 — 2026-12-24
+
+- 重构：**班长视频加载器（BZ_RippleClip）** —— 白瓷／暗室双主题布局、关键帧快速寻帧缩略图、流式波形解码与独立线程池＋代际取消令牌，根治长视频超时无响应。
+- 变更：**移除导演台内置默认提示词** —— 无提示词场景按 0 字送模型，不再注入演示文案。
+- 新增：3 张节点截图（视频加载器、H3 多角色替换、视频合并电影调色台）与 2 个工作流（角色替换、moss 文生图）。
+
+### v2.2.7 — 2026-12-23
+
+- 新增：**外部导入视频直通二采／三采／超分** —— 时间轴拖入的外部视频改为按需现编 VAE 与音频 VAE 潜空间并缓存内容指纹，无需一采潜空间档；重跑一采仍严格校验。
+- 更新：标准三采工作流至 1222 版。
+
+### v2.2.6 — 2026-12-22
+
+- 修复：**跨工程提示词串词** —— 切换工程不再带走旧文案；编译提交与一采指纹只认当前段字段。
+- 更新：**H3 终极放大 Pro** —— 面板重排消除左下留白；Pro 与旧放大节点移除去拖影参数与模型选择。
+- 新增：**文案台清空提示词按钮** —— 顶栏二次确认后清空当前段提示词与片子级基调。
+- 修复：**多段监视器播放** —— 整片预热改为线程安全投递，预览原子替换，Windows 占用时自动写时复制。
+- 修复：**并发渲染崩溃** —— 阶段成片原子归档，避免多阶段同时写同名 MP4 触发 PyAV 崩溃；前端断连不再假死。
+
+### v2.2.5 — 2026-12-21
+
+- 新增：**逐阶实时收片** —— 每段成片落盘后立即进时间轴与监视器，阶段状态灯同步刷新。
+- 修复：**终极放大 Pro 阶段编排** —— 关一采开二采／三采不再报存档档位判定失败；`BanZhang_MMH3_UpscalePro` 已纳入解码与票据识别。
+- 更新：**README 界面预览** —— 新增 Tela 引擎、万能模型中枢与导演台／文案台／媒体架三栏总览图，移除五张旧预览图。
+
+### v2.2.4 — 2026-12-21
+
+- 新增：**RTX 多级精修** —— 1–3 步 GPU 流水线，按显存自动装载、并行流式处理与 H.264 预览输出。
+- 新增：**H3 终极放大 Pro** —— 自定义 Sigmas、放大参数与渲染三合一，修复时间核心与去噪判定等问题。
+- 新增：**万能模型中枢** —— UNet、CLIP、视频/音频 VAE 与 Checkpoint 五合一加载。
+- 新增：**WebGL2 视频实时调色台** —— 实时预览、3D LUT、胶片颗粒与后端调色渲染。
+- 更新：**导演台、文案台、媒体架、参照图替换** —— 白瓷/暗室双主题、布局修复与性能优化。
+- 改进：**Tela v0.5.25** —— 原生两阶段潜空间放大、续拍桥接、运行后自动释放、缓存与种子修复、启动前体检。
+- 修复：**工程隔离**、跨工程画面残留、队列旁路穿透与 `dmad_renoise` 全局采样器注册。
+- 更新：标准三采与 Tela 工作流至 1221 版。
+
+### v2.2.3 — 2026-12-18
+
+- 新增：**Tela 实时采样预览** —— 三采运行时可把实时预览帧送到导演台监视器，控制台与日志保持干净。
+- 改进：**自动推送整片**会把主渲染累计耗时带入下游视频合并节点。
+- 更新：**媒体架**引用状态、参考音频独立截取时长与同名预览版本管理。
+- 修复：**参照图替换**在文案编辑或手动换图后仍被旧记录覆盖的问题；开场构图建栏冲突遵守 9 图限制。
+- 更新：夸克模型网盘链接。
+
+### 2026-12-15
+
+- 新增：**H3 加速档位持久化** —— 按显卡／精度／8K 序列分桶记录本机实测耗时与误差，换提示词、改帧数或重启后不再重复在线试算。
+- 新增：**扩散步缓存** —— 仅当中步特征变化（全局／逐帧／局部）都在阈值内才跳过，快动作立即回退完整运行，避免拖影。
+- 新增：**时间核心** —— H3 17n+5 栅格算术、零解码潜空间运动打分与自适应 1x–4x 分块、保范数潜空间非锐化。
+- 新增：**Tela 优化策略**（自动／智能／速度优先／显存优先）；加速、VAE 解码、放大与媒体架前端同步更新。
 
 ### 2026-12-13
 

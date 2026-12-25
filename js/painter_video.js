@@ -1,5 +1,52 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { isVideoRestoreWindow } from "./bz_rack.js";
+import {
+    BZ_TUNE_SPEC,
+    BZ_TUNE_FLAT,
+    BZ_TUNE_LEGACY,
+    BZ_PRESETS,
+    bzTuneDefaults,
+    isTuneActive,
+    formatTuneVal,
+    parseCubeLut,
+    BzWebGLGrader,
+} from "./bz_video_grader.js";
+
+// 跨节点共享的 LUT 文件缓存与调色参数剪贴板
+const _bzLutDataCache = new Map();
+let _bzLutListCache = null;
+let _bzTuneClipboard = null;
+
+async function bzFetchLutList(force = false) {
+    if (!force && Array.isArray(_bzLutListCache)) return _bzLutListCache;
+    try {
+        const resp = await api.fetchApi("/banzhang_api/grade_luts");
+        if (resp.ok) {
+            const j = await resp.json();
+            if (Array.isArray(j.luts)) {
+                _bzLutListCache = j.luts;
+                return _bzLutListCache;
+            }
+        }
+    } catch (_) {}
+    return _bzLutListCache || [];
+}
+
+async function bzLoadLutMeta(name) {
+    if (!name) return null;
+    if (_bzLutDataCache.has(name)) return _bzLutDataCache.get(name);
+    try {
+        const resp = await api.fetchApi(`/banzhang_api/grade_lut_file?name=${encodeURIComponent(name)}`);
+        if (!resp.ok) return null;
+        const text = await resp.text();
+        const meta = parseCubeLut(text);
+        if (meta) _bzLutDataCache.set(name, meta);
+        return meta;
+    } catch (_) {
+        return null;
+    }
+}
 
 // 判断节点当前是否在画布可视区内（同步只覆盖视口内的节点，视口外不解码）。
 // 换算必须用官方 DragAndScale 的口径 convertOffsetToCanvas：
@@ -46,23 +93,28 @@ function bzSetVideoSrc(v, src) {
     // 的旧 src 留在 _bzReleased 里，点播放时盖回旧片
     v._bzResetSeek?.();
     v._bzReleased = null;
+    v._bzRestoring = false;
+    v._bzRestoreCbs = null;
     clearTimeout(v._bzIdleTimer);
     v._bzIdleTimer = null;
     v.src = src;
 }
 function bzReleaseVideoBuffer(v) {
-    if (!v || v._bzScrubbing || !v.getAttribute("src")) return;
+    if (!v || v._bzScrubbing || v._bzRestoring || !v.getAttribute("src")) return;
     // 执行时再判一次：定时器是在「非同步」时刻排下的，到点时可能已经进了同步。
     // 只在排程处判会被跨过，症状是「开着同步，20 秒后画面突然冻住不动」。
     if (window.VideoSyncController?.enabled) return;
+    // 尚未解码出真实画面（readyState < 2）绝不释放：否则截出黑图并销毁 <video>
+    if (v.readyState < 2) return;
     // 没有海报顶着就不许释放：释放会把 video 藏起来，没海报就是纯黑屏。
     // 同步退出后会走到这里（此前 video 是显示态），必须留这道门。
-    if (!v.parentElement?.querySelector("img.bz-still")) return;
+    const img = v.parentElement?.querySelector("img.bz-still");
+    if (!img) return;
+    if (!bzCaptureCurrentFrame(v, img)) return;
     v._bzReleased = { src: v.getAttribute("src"), t: v.currentTime || 0 };
     clearTimeout(v._bzIdleTimer);
     v._bzIdleTimer = null;
     v.pause();                      // onpause 里看到 _bzReleased 已置位，不会重启定时器
-    bzCaptureCurrentFrame(v, v.parentElement.querySelector("img.bz-still"));
     bzShowFrame(v, false);          // 当前帧顶上来，画面不黑也不跳首帧
     v.removeAttribute("src");
     v.load();                       // 真正把已缓冲的媒体数据交还浏览器
@@ -82,30 +134,59 @@ function bzCancelRelease(v) {
     clearTimeout(v._bzIdleTimer);
     v._bzIdleTimer = null;
 }
-// 有人要播放：必要时先把缓冲装回（有 0.3~2s 重载延迟）
+// 有人要播放：必要时先把缓冲装回（加防竞态锁，避免大文件重载期间连点播放导致 seek/play 打架卡死）
 function bzEnsureVideoSrc(v, onReady, restorePosition = true) {
-    const r = v?._bzReleased;
+    if (!v) return;
+    if (v._bzRestoring) {
+        if (onReady) (v._bzRestoreCbs = v._bzRestoreCbs || []).push(onReady);
+        return;
+    }
+    const r = v._bzReleased;
     if (!r) { onReady?.(); return; }
     v._bzReleased = null;
     clearTimeout(v._bzIdleTimer);   // 上一轮排的释放到点会把刚装回的又抽走
     v._bzIdleTimer = null;
     v.src = r.src;
     if (!restorePosition) return;
-    const seek = () => { try { v.currentTime = r.t; } catch (_) {} bzShowFrame(v, true); onReady?.(); };
-    if (v.readyState >= 1) seek();
-    else v.addEventListener("loadedmetadata", seek, { once: true });
+    v._bzRestoring = true;
+    v._bzRestoreCbs = onReady ? [onReady] : [];
+    const flush = (ok) => {
+        if (!v._bzRestoring) return;
+        v._bzRestoring = false;
+        const cbs = v._bzRestoreCbs || [];
+        v._bzRestoreCbs = null;
+        if (ok) {
+            try {
+                if (r.t > 0.01 && Math.abs((v.currentTime || 0) - r.t) > 0.04) v.currentTime = r.t;
+            } catch (_) {}
+            bzShowFrame(v, true);
+            for (const cb of cbs) { try { cb(); } catch (_) {} }
+        }
+    };
+    const onReadyEvt = () => flush(true);
+    const onErrEvt = () => flush(false);
+    // preload="metadata" + HTTP Range 206 下浏览器停在 loadedmetadata，必须在此恢复位置并交由 play() 拉流
+    if (v.readyState >= 1) {
+        flush(true);
+    } else {
+        v.addEventListener("loadedmetadata", onReadyEvt, { once: true });
+        v.addEventListener("error", onErrEvt, { once: true });
+    }
 }
 // 画面只有两个来源：播放中的原片、停下来的那一帧。暂停瞬间直接从原片截，
 // 独立预览从原片截图，同步预览或原片解码失败时才交给后端取帧。
 function bzCaptureCurrentFrame(v, img) {
-    if (!img || img._bzIsStillMode || !v.videoWidth || !v.videoHeight) return false;
+    if (!img || img._bzIsStillMode || !v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
     try {
+        // 海报仅用于预览占位：按最大边 960px 等比缩放，避免 2.8K/5K 全尺寸同步截图卡死主线程
+        const maxSide = 960;
+        const scale = Math.min(1, maxSide / Math.max(v.videoWidth, v.videoHeight));
         const c = document.createElement("canvas");
-        c.width = v.videoWidth;
-        c.height = v.videoHeight;
+        c.width = Math.max(2, Math.round(v.videoWidth * scale));
+        c.height = Math.max(2, Math.round(v.videoHeight * scale));
         c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
         if (img._bzObjURL) { URL.revokeObjectURL(img._bzObjURL); img._bzObjURL = null; }
-        img.src = c.toDataURL("image/jpeg", 0.92);
+        img.src = c.toDataURL("image/jpeg", 0.90);
         return true;
     } catch (_) { return false; }
 }
@@ -147,7 +228,8 @@ function bzShowFrame(v, showVideo) {
     // 只靠 onplay/onpause 补不齐：预览恢复时是「截首帧→释放缓冲→pause()」，
     // 从未播放过就不会触发 pause 事件，图标会一直撒谎显示 ⏸️。
     const btn = v._bzPlayBtn;
-    if (btn) btn.innerText = (showVideo && !v.paused) ? "⏸️" : "▶️";
+    if (btn) btn.textContent = (showVideo && !v.paused) ? "⏸" : "▶";
+    v._bzGrader?.onMediaUpdate?.();
 }
 
 function bzInstallPreviewSeek(node, video, seek, timeText) {
@@ -162,11 +244,37 @@ function bzInstallPreviewSeek(node, video, seek, timeText) {
         if (Number.isFinite(video.duration) && video.duration > 0) duration = video.duration;
         return duration || (node._painter_frames || bzFrameInfo(node)?.frames || 0) / fps();
     };
+    const fmt = (t) => {
+        const s = Math.max(0, Math.floor(Number.isFinite(t) ? t : 0));
+        return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    };
     function paint(percent, time) {
-        const seconds = Math.max(0, Math.floor(time));
-        timeText.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-        seek.style.background = `linear-gradient(to right, #777 ${percent}%, #333 ${percent}%)`;
+        const p = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
+        const len = mediaDuration();
+        timeText.textContent = len > 0 ? `${fmt(time)} / ${fmt(len)}` : fmt(time);
+        seek.style.setProperty("--prog", `${p.toFixed(2)}%`);
     }
+    video._bzStepFrame = (delta) => {
+        const len = mediaDuration();
+        if (!(len > 0)) return;
+        const stepSec = 1 / fps();
+        const cur = video._bzReleased ? video._bzReleased.t : (video.currentTime || 0);
+        const nextT = Math.max(0, Math.min(Math.max(0, len - 0.5 / fps()), cur + delta * stepSec));
+        const pct = (nextT / len) * 100;
+        seek.value = String(pct);
+        const sync = !!window.VideoSyncController?.enabled;
+        target = { percent: pct, sync, final: true };
+        video._bzScrubbing = true;
+        paint(pct, nextT);
+        if (sync) {
+            if (video._bzReleased) video._bzReleased.t = nextT;
+        } else {
+            bzCancelRelease(video);
+            if (!video.paused) video.pause();
+            if (video._bzReleased) bzEnsureVideoSrc(video, null, false);
+        }
+        schedule();
+    };
     function finish(native) {
         target = null;
         video._bzScrubbing = false;
@@ -249,7 +357,11 @@ function bzInstallPreviewSeek(node, video, seek, timeText) {
         seek.value = percent;
         paint(percent, video.currentTime);
     };
-    video.addEventListener("loadedmetadata", () => { mediaDuration(); schedule(); });
+    video.addEventListener("loadedmetadata", () => {
+        mediaDuration();
+        if (!target) paint(0, video.currentTime || 0);
+        schedule();
+    });
     for (const event of ["loadeddata", "seeked", "error"]) {
         video.addEventListener(event, schedule);
     }
@@ -575,20 +687,24 @@ const VideoSyncController = {
         const bar = document.createElement("div");
         bar.style.cssText = `
             position:fixed; left:50%; top:52px; transform:translateX(-50%);
-            z-index:99999; display:flex; align-items:center; gap:10px;
-            padding:6px 12px; border-radius:8px;
-            background:rgba(18,18,18,0.92); border:1px solid #333;
-            box-shadow:0 2px 12px rgba(0,0,0,0.5);
-            font-family:-apple-system,'Microsoft YaHei','Segoe UI',sans-serif;
-            font-size:12px; color:#bbb;
+            z-index:99999; display:flex; align-items:center; gap:8px;
+            padding:6px 14px; border-radius:999px;
+            background:rgba(20,22,29,0.92); backdrop-filter:blur(14px);
+            border:1px solid rgba(255,255,255,0.12);
+            box-shadow:0 10px 28px rgba(0,0,0,0.5);
+            font-family:-apple-system,'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif;
+            font-size:12px; color:#f2f4f8; user-select:none;
         `;
         bar.innerHTML = `
             <style>
-                .bz-sb-title { color:#999; font-size:11px; white-space:nowrap; }
-                .bz-sb-btn { background:none; border:none; cursor:pointer; font-size:15px; color:#999; padding:0 2px; line-height:1; }
-                .bz-sb-btn:hover { color:#ddd; }
-                .bz-sb-seek { width:160px; height:4px; cursor:pointer; accent-color:#888; margin:0; }
-                .bz-sb-time { min-width:78px; text-align:center; color:#888; font-size:11px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+                .bz-sb-title { color:#a3e635; font-size:11.5px; font-weight:700; white-space:nowrap; }
+                .bz-sb-btn { width:24px; height:24px; display:inline-flex; align-items:center; justify-content:center;
+                    background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.10); border-radius:999px;
+                    cursor:pointer; font-size:12px; color:#d4d8e4; padding:0; line-height:1; transition:all .14s; }
+                .bz-sb-btn:hover { background:rgba(99,102,241,0.30); border-color:rgba(99,102,241,0.6); color:#fff; }
+                .bz-sb-seek { width:180px; height:4px; cursor:pointer; accent-color:#6366f1; margin:0; }
+                .bz-sb-time { min-width:82px; text-align:center; color:#a6afbf; font-size:11px;
+                    font-family:ui-monospace,Consolas,monospace; font-variant-numeric:tabular-nums; white-space:nowrap; }
             </style>
             <span class="bz-sb-title">🎬 同步</span>
             <button class="bz-sb-btn" data-act="prev" title="上一帧">◀</button>
@@ -639,92 +755,363 @@ window.VideoSyncController = VideoSyncController;
 
 // 版本标记必须打在文件最外层：ComfyUI 批量加载扩展时，只要有别的扩展 404/失败，
 // 整批 setup() 都会被跳过，写在 setup 里的日志永远不会出现，等于没有验证手段
-console.log("[班长视频合并] 前端 v1.22 已加载（拖动原生 seek：按下装回片源、硬件解码跟手、松手截帧交还缓冲；同步预览走老路）");
+console.log("[班长视频合并] 前端 v2.0 已加载（WebGL2 实时电影调色引擎 + .cube 3D LUT + 35mm 胶片质感 + 分屏滑杆对比）");
 
-// 调色参数表：控件名 / 默认值 / 滑条范围 / 显示格式，一处定义，面板、写入、恢复共用
-const BZ_TUNE_SPEC = [
-    { g: "饱和度", c: "#8ad4a8", rows: [
-        { k: "sat", w: "🎨 饱和度", label: "饱和度", min: 0, max: 200, def: 100, scale: 100, unit: "%" },
-    ]},
-    { g: "泛光 Bloom", c: "#f0c674", rows: [
-        { k: "bloom",    w: "✨ 泛光强度", label: "强度", min: 0, max: 100, def: 0,  scale: 100, unit: "%" },
-        { k: "bloomThr", w: "✨ 泛光起点", label: "起点 · 多亮才发光", min: 0, max: 95, def: 75, scale: 100, unit: "%" },
-        { k: "bloomRad", w: "✨ 泛光范围", label: "范围 · 扩散多远", min: 1, max: 10, step: 0.5, def: 4, scale: 1, unit: "" },
-    ]},
-    { g: "柔雾 Mist", c: "#a8c8f0", rows: [
-        { k: "soft",    w: "🌫️ 柔雾强度", label: "强度 · 柔焦量", min: 0, max: 100, def: 0,  scale: 100, unit: "%" },
-        { k: "softRad", w: "🌫️ 柔焦范围", label: "柔焦范围", min: 1, max: 10, step: 0.5, def: 4, scale: 1, unit: "" },
-        { k: "haze",    w: "🌫️ 灰雾浓度", label: "灰雾 · 抬黑位", min: 0, max: 100, def: 30, scale: 100, unit: "%" },
-    ]},
-    { g: "暖晕 Halation", c: "#f0a86a", rows: [
-        { k: "warm",    w: "🔥 暖晕强度", label: "强度 · 红橙溢出", min: 0, max: 100, def: 0,  scale: 100, unit: "%" },
-        { k: "warmThr", w: "🔥 暖晕起点", label: "起点 · 多亮才出暖晕", min: 0, max: 95, def: 70, scale: 100, unit: "%" },
-        { k: "warmRad", w: "🔥 暖晕范围", label: "范围 · 扩散多远", min: 1, max: 10, step: 0.5, def: 5, scale: 1, unit: "" },
-    ]},
-];
-
-const BZ_TUNE_FLAT = BZ_TUNE_SPEC.flatMap(g => g.rows.map(r => ({ ...r, color: g.c })));
-
-// 上一版存的老属性名 → 新参数名，仅用于迁移用户已经调好的值
-const BZ_TUNE_LEGACY = {
-    bz_preview_sat: "sat", bz_preview_bloom: "bloom",
-    bz_preview_bloom_thr: "bloomThr", bz_preview_bloom_rad: "bloomRad",
-    bz_preview_soft: "soft", bz_preview_warm: "warm",
-};
-
-function bzTuneDefaults() {
-    const t = {};
-    BZ_TUNE_FLAT.forEach(r => { t[r.k] = r.def / r.scale; });
-    return t;
-}
-
-/** 面板样式只注入一次（玻璃质感 + 细滑条，配色随主题走深色） */
+/** 面板与悬浮影院主样式只注入一次（方案 C：默认星夜暗室 + 一键切柔光白瓷） */
 function bzInjectTuneStyle() {
-    if (document.getElementById("bz-tune-style")) return;
+    const old = document.getElementById("bz-tune-style");
+    if (old) old.remove();
     const s = document.createElement("style");
     s.id = "bz-tune-style";
     s.textContent = `
-.bz-tune-panel{position:fixed;z-index:10000;width:238px;box-sizing:border-box;border-radius:12px;overflow:hidden;
-background:linear-gradient(180deg,rgba(32,32,37,.97),rgba(21,21,25,.97));border:1px solid rgba(255,255,255,.09);
-box-shadow:0 14px 34px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.45);backdrop-filter:blur(14px);
-font-family:-apple-system,'Microsoft YaHei','Segoe UI',sans-serif;color:#e8e8ea;user-select:none;}
-.bz-tune-head{display:flex;align-items:center;gap:7px;padding:9px 11px 8px;border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.035);}
-.bz-tune-head b{flex:1;font-size:12px;font-weight:600;letter-spacing:.4px;}
-.bz-tune-x{background:none;border:none;color:#999;cursor:pointer;font-size:13px;line-height:1;padding:2px 3px;border-radius:4px;}
-.bz-tune-x:hover{color:#fff;background:rgba(255,255,255,.1);}
-.bz-tune-body{padding:2px 11px 4px;max-height:min(72vh,620px);overflow-y:auto;}
-.bz-tune-body::-webkit-scrollbar{width:6px}
-.bz-tune-body::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border-radius:3px}
-.bz-grp{margin-top:9px}
-.bz-grp-t{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:600;color:#d2d2d8;margin:0 0 6px}
-.bz-grp-t i{width:6px;height:6px;border-radius:50%;display:inline-block;flex:none}
-.bz-grp-t u{flex:1;height:1px;background:rgba(255,255,255,.09);text-decoration:none}
-.bz-row{display:flex;align-items:center;justify-content:space-between;margin:0 0 2px}
-.bz-row span{font-size:10.5px;color:#96969e}
-.bz-row b{font-size:10.5px;font-weight:600;font-family:ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}
-.bz-tune-range{-webkit-appearance:none;appearance:none;width:100%;height:13px;margin:0 0 8px;background:transparent;cursor:pointer;display:block}
-.bz-tune-range::-webkit-slider-runnable-track{height:3px;border-radius:2px;
-background:linear-gradient(to right,var(--c) 0 var(--p),rgba(255,255,255,.13) var(--p) 100%)}
-.bz-tune-range::-webkit-slider-thumb{-webkit-appearance:none;width:11px;height:11px;margin-top:-4px;border-radius:50%;
-background:#f4f4f6;border:2px solid var(--c);box-shadow:0 1px 3px rgba(0,0,0,.5)}
-.bz-tune-range::-moz-range-track{height:3px;border-radius:2px;background:rgba(255,255,255,.13)}
-.bz-tune-range::-moz-range-progress{height:3px;border-radius:2px;background:var(--c)}
-.bz-tune-range::-moz-range-thumb{width:9px;height:9px;border-radius:50%;background:#f4f4f6;border:2px solid var(--c)}
-.bz-tune-foot{display:flex;gap:6px;padding:8px 11px;border-top:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.02)}
-.bz-btn{flex:1;padding:5px 0;border-radius:8px;font-size:11px;cursor:pointer;text-align:center;
-border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:#d8d8dc;
-font-family:inherit;transition:background .12s}
-.bz-btn:hover{background:rgba(255,255,255,.13)}
-.bz-btn.main{flex:1.4;background:#3a6ea5;border-color:#4a80bb;color:#fff;font-weight:600}
-.bz-btn.main:hover{background:#4a80bb}
-.bz-preview-fullscreen{padding:0 3px;border:0;border-radius:4px;background:transparent;
-color:#eee;cursor:pointer;font:18px/24px 'Segoe UI Symbol',sans-serif;flex:none}
-.bz-preview-fullscreen:hover,.bz-preview-fullscreen:focus-visible{background:#ffffff22}
+/* ── 悬浮影院主容器双模变量 ── */
+.bz-video-preview {
+  position:relative; display:flex; flex-direction:column; width:100%; overflow:hidden;
+  box-sizing:border-box; border-radius:12px; border:1px solid var(--vc-line);
+  background:var(--vc-bg); color:var(--vc-ink);
+  font:12px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  color-scheme:dark;
+  --vc-bg:#14161d; --vc-surf:#1c1f29; --vc-surf2:#242836; --vc-deep:#101218;
+  --vc-ink:#f2f4f8; --vc-ink2:#a6afbf; --vc-ink3:#7e8799;
+  --vc-line:rgba(255,255,255,.09); --vc-line2:rgba(255,255,255,.15);
+  --vc-accent:#6366f1; --vc-accent-soft:rgba(99,102,241,.20); --vc-accent-line:rgba(99,102,241,.55);
+  --vc-lime:#a3e635; --vc-lime-ink:#142605;
+  --vc-play-bg:#f2f4f8; --vc-play-ink:#14161d;
+}
+.bz-video-preview[data-theme="light"] {
+  color-scheme:light;
+  --vc-bg:#f2f4f9; --vc-surf:#ffffff; --vc-surf2:#f5f7fc; --vc-deep:#e9edf6;
+  --vc-ink:#16181f; --vc-ink2:#4b5565; --vc-ink3:#768094;
+  --vc-line:#e2e6f0; --vc-line2:#cfd6e4;
+  --vc-accent:#5b6bff; --vc-accent-soft:rgba(91,107,255,.12); --vc-accent-line:rgba(91,107,255,.45);
+  --vc-lime:#a3e635; --vc-lime-ink:#1a2e05;
+  --vc-play-bg:#16181f; --vc-play-ink:#ffffff;
+}
+.bz-video-preview * { box-sizing:border-box; }
+.bz-video-preview [hidden] { display:none !important; }
+
+/* ── 顶栏（极简单行摘要胶囊 + 状态丸 + 快捷工具） ── */
+.bz-cinema-top {
+  flex:0 0 38px; height:38px; display:flex; align-items:center; justify-content:space-between;
+  gap:6px; padding:0 8px; background:var(--vc-surf); border-bottom:1px solid var(--vc-line);
+  user-select:none;
+}
+.bz-cinema-top-l, .bz-cinema-top-r { display:flex; align-items:center; gap:5px; min-width:0; }
+.bz-cinema-top-l { flex:1 1 auto; }
+.bz-cinema-top-r { flex:0 0 auto; }
+.bz-vc-pill {
+  display:inline-flex; align-items:center; gap:5px; max-width:100%; height:24px; padding:0 9px;
+  border-radius:999px; border:1px solid var(--vc-line2); background:var(--vc-surf2);
+  color:var(--vc-ink2); font:inherit; font-size:11px; cursor:pointer; white-space:nowrap;
+  transition:border-color .14s, color .14s, background .14s;
+}
+.bz-vc-pill:hover { border-color:var(--vc-accent-line); color:var(--vc-ink); }
+.bz-vc-pill[aria-expanded="true"] { border-color:var(--vc-accent); color:var(--vc-ink); background:var(--vc-accent-soft); }
+.bz-vc-pill-txt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.bz-vc-status {
+  display:inline-flex; align-items:center; gap:5px; height:24px; padding:0 9px;
+  border-radius:999px; font-size:11px; font-weight:700; white-space:nowrap;
+  background:var(--vc-surf2); border:1px solid var(--vc-line2); color:var(--vc-ink2);
+  font-variant-numeric:tabular-nums;
+}
+.bz-vc-status::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--vc-ink3); }
+.bz-vc-status[data-ready="true"] { background:var(--vc-lime); border-color:transparent; color:var(--vc-lime-ink); }
+.bz-vc-status[data-ready="true"]::before { background:#15803d; }
+.bz-vc-icon-btn {
+  display:inline-flex; align-items:center; justify-content:center; gap:3px; height:24px; min-width:24px;
+  padding:0 7px; border-radius:999px; border:1px solid var(--vc-line2); background:var(--vc-surf2);
+  color:var(--vc-ink2); font:inherit; font-size:11px; cursor:pointer; transition:all .14s;
+}
+.bz-vc-icon-btn:hover:not(:disabled) { border-color:var(--vc-accent-line); color:var(--vc-ink); }
+.bz-vc-icon-btn:disabled { opacity:.38; cursor:default; }
+
+/* ── 顶栏展开的导出设置抽屉 ── */
+.bz-cinema-drawer {
+  flex:0 0 auto; padding:9px 10px 10px; background:var(--vc-surf); border-bottom:1px solid var(--vc-line);
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px 9px;
+}
+.bz-vc-fld { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.bz-vc-fld.full { grid-column:1 / -1; }
+.bz-vc-fld > span { font-size:10.5px; color:var(--vc-ink3); }
+.bz-vc-fld input, .bz-vc-fld select {
+  width:100%; min-width:0; height:27px; padding:2px 7px; border-radius:7px;
+  border:1px solid var(--vc-line2); background:var(--vc-surf2); color:var(--vc-ink);
+  font:inherit; font-size:11.5px; font-variant-numeric:tabular-nums; outline:none;
+}
+.bz-vc-fld input:focus, .bz-vc-fld select:focus { border-color:var(--vc-accent); }
+.bz-vc-toggles { grid-column:1 / -1; display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding-top:2px; }
+.bz-vc-toggle { display:inline-flex; align-items:center; gap:6px; font-size:11.5px; color:var(--vc-ink2); cursor:pointer; }
+.bz-vc-switch {
+  appearance:none; -webkit-appearance:none; width:30px; height:17px; border-radius:999px;
+  background:var(--vc-line2); position:relative; cursor:pointer; margin:0; transition:background .15s;
+}
+.bz-vc-switch::after {
+  content:""; position:absolute; top:2px; left:2px; width:13px; height:13px;
+  border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(0,0,0,.25); transition:transform .15s;
+}
+.bz-vc-switch:checked { background:var(--vc-accent); }
+.bz-vc-switch:checked::after { transform:translateX(13px); }
+
+/* ── 核心 16:9 审片视口 ── */
+.bz-cinema-stage {
+  position:relative; flex:1 1 auto; min-height:0; width:100%; background:#0a0b0f;
+  display:flex; align-items:center; justify-content:center; overflow:hidden;
+}
+.bz-cinema-stage > video,
+.bz-cinema-stage > img.bz-still {
+  width:100%; height:100%; object-fit:contain; background:#000; display:block; cursor:pointer;
+}
+.bz-cinema-empty {
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px;
+  color:#7e8799; text-align:center; padding:18px; user-select:none; pointer-events:none;
+}
+.bz-cinema-empty-ico {
+  width:38px; height:38px; border-radius:12px; display:flex; align-items:center; justify-content:center;
+  background:rgba(99,102,241,.14); border:1px solid rgba(99,102,241,.30); font-size:18px;
+}
+.bz-cinema-empty b { font-size:12.5px; color:#d2d7e3; font-weight:600; }
+.bz-cinema-empty span { font-size:11px; color:#7e8799; }
+.bz-fold-btn {
+  position:absolute; top:8px; right:8px; z-index:20;
+  height:24px; min-width:24px; padding:0 7px; border-radius:999px;
+  border:1px solid rgba(255,255,255,.18); background:rgba(16,18,24,.64); backdrop-filter:blur(6px);
+  color:#e4e7ef; cursor:pointer; font-size:12px; line-height:1; display:none; align-items:center; justify-content:center;
+}
+.bz-video-preview.video-only .bz-fold-btn { display:inline-flex; }
+
+/* ── 底部双行悬浮控制岛 ── */
+.bz-controls-bar {
+  position:relative; flex:0 0 auto; width:100%; background:var(--vc-surf);
+  border-top:1px solid var(--vc-line); padding:7px 10px 6px;
+  display:flex; flex-direction:column; gap:5px; overflow:visible; user-select:none;
+}
+.bz-ctrl-main { display:flex; align-items:center; gap:6px; min-height:28px; }
+.bz-ctrl-play {
+  width:28px; height:28px; border-radius:50%; border:0; background:var(--vc-play-bg);
+  color:var(--vc-play-ink); display:inline-flex; align-items:center; justify-content:center;
+  cursor:pointer; font-size:12px; flex:0 0 auto; transition:transform .1s, opacity .14s;
+}
+.bz-ctrl-play:hover { opacity:.9; }
+.bz-ctrl-play:active { transform:scale(.94); }
+.bz-ctrl-step {
+  width:24px; height:24px; border-radius:7px; border:1px solid var(--vc-line2);
+  background:var(--vc-surf2); color:var(--vc-ink2); display:inline-flex; align-items:center;
+  justify-content:center; cursor:pointer; font-size:10px; padding:0; flex:0 0 auto;
+}
+.bz-ctrl-step:hover { border-color:var(--vc-accent-line); color:var(--vc-ink); }
+.bz-ctrl-seek {
+  flex:1 1 auto; min-width:40px; height:6px; margin:0; cursor:pointer; appearance:none;
+  -webkit-appearance:none; border-radius:999px; outline:none;
+  background:linear-gradient(90deg, var(--vc-accent) 0%, var(--vc-lime) var(--prog, 0%), var(--vc-deep) var(--prog, 0%));
+}
+.bz-ctrl-seek::-webkit-slider-thumb {
+  -webkit-appearance:none; width:12px; height:12px; border-radius:50%;
+  background:#fff; border:2px solid var(--vc-accent); box-shadow:0 1px 4px rgba(0,0,0,.4);
+}
+.bz-ctrl-seek::-moz-range-thumb {
+  width:12px; height:12px; border-radius:50%; background:#fff; border:2px solid var(--vc-accent);
+}
+.bz-ctrl-time {
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-variant-numeric:tabular-nums;
+  font-size:11px; color:var(--vc-ink2); min-width:72px; text-align:center; flex:0 0 auto;
+}
+.bz-ctrl-btn {
+  height:24px; min-width:24px; padding:0 6px; border-radius:7px; border:1px solid var(--vc-line);
+  background:var(--vc-surf2); color:var(--vc-ink2); display:inline-flex; align-items:center;
+  justify-content:center; gap:3px; cursor:pointer; font:inherit; font-size:11px; flex:0 0 auto;
+}
+.bz-ctrl-btn:hover { border-color:var(--vc-accent-line); color:var(--vc-ink); }
+.bz-ctrl-btn.accent { background:var(--vc-accent-soft); border-color:var(--vc-accent-line); color:var(--vc-accent); font-weight:650; }
+.bz-ctrl-meta {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  font-size:10.5px; color:var(--vc-ink3); min-height:16px; font-variant-numeric:tabular-nums;
+}
+.bz-ctrl-meta-l {
+  display:inline-flex; align-items:center; gap:5px; min-width:0; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; cursor:pointer;
+}
+.bz-ctrl-meta-l:hover { color:var(--vc-ink); }
+.bz-ctrl-meta-r { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--vc-ink3); }
+
+/* ── 调色台浮窗 · 方案 A：分页精控浮窗（同步白瓷 / 暗室主题，1:1 清晰像素） ── */
+.bz-tune-panel{
+  --tp-bg:#14161D;--tp-card:#1C1F2A;--tp-surf:#222634;--tp-line:#2B3040;--tp-line2:#383F54;
+  --tp-ink:#F1F5F9;--tp-ink2:#94A3B8;--tp-ink3:#64748B;
+  --tp-accent:#6373FF;--tp-accent-soft:rgba(99,115,255,.16);
+  --tp-lime:#A3E635;--tp-lime-ink:#111827;
+  --tp-cta:#6373FF;--tp-cta-hover:#5262F5;--tp-cta-ink:#FFFFFF;
+  --tp-console:#101218;
+  position:fixed;z-index:10000;width:380px;box-sizing:border-box;border-radius:16px;overflow:hidden;
+  background:var(--tp-bg);border:1px solid var(--tp-line);
+  box-shadow:0 18px 46px rgba(0,0,0,.55),0 2px 8px rgba(0,0,0,.35);
+  font-family:-apple-system,'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif;
+  color:var(--tp-ink);user-select:none;
+}
+.bz-tune-panel[data-theme="light"]{
+  --tp-bg:#F2F4F9;--tp-card:#FFFFFF;--tp-surf:#EAEFF6;--tp-line:#E2E8F0;--tp-line2:#CBD5E1;
+  --tp-ink:#16181F;--tp-ink2:#64748B;--tp-ink3:#94A3B8;
+  --tp-accent:#5B6BFF;--tp-accent-soft:rgba(91,107,255,.12);
+  --tp-lime:#A3E635;--tp-lime-ink:#1A2E05;
+  --tp-cta:#16181F;--tp-cta-hover:#272B38;--tp-cta-ink:#FFFFFF;
+  --tp-console:#E8EDF5;
+  box-shadow:0 18px 44px rgba(15,23,42,.18),0 2px 8px rgba(15,23,42,.07);
+}
+.bz-tune-panel *{box-sizing:border-box}
+.bz-tune-head{
+  display:flex;align-items:center;gap:4px;padding:10px 11px 9px;
+  cursor:grab;border-bottom:1px solid var(--tp-line);
+}
+.bz-tune-head.is-dragging{cursor:grabbing}
+.bz-tune-title-wrap{display:flex;align-items:center;gap:5px;flex:1;min-width:0}
+.bz-tune-head b{font-size:12.5px;font-weight:700;letter-spacing:.2px;white-space:nowrap}
+.bz-tune-live{
+  display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-radius:999px;
+  background:var(--tp-lime);color:var(--tp-lime-ink);font-size:9.5px;font-weight:700;white-space:nowrap;flex-shrink:0;
+}
+.bz-tune-live::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor}
+.bz-tune-mini{
+  background:var(--tp-card);border:1px solid var(--tp-line);color:var(--tp-ink2);cursor:pointer;
+  font-size:10.5px;font-weight:600;line-height:1;padding:4.5px 6px;border-radius:7px;
+  font-family:inherit;white-space:nowrap;flex-shrink:0;transition:all .14s;
+}
+.bz-tune-mini:hover{border-color:var(--tp-accent);color:var(--tp-ink)}
+.bz-tune-mini.active{background:var(--tp-accent);border-color:var(--tp-accent);color:#fff}
+.bz-tune-x{
+  background:transparent;border:none;color:var(--tp-ink2);cursor:pointer;
+  font-size:13px;line-height:1;width:24px;height:24px;border-radius:7px;
+  display:inline-flex;align-items:center;justify-content:center;padding:0;
+}
+.bz-tune-x:hover{background:var(--tp-surf);color:var(--tp-ink)}
+
+/* 电影预设条 */
+.bz-preset-bar{
+  display:flex;flex-wrap:wrap;gap:4px;padding:8px 12px 7px;
+}
+.bz-preset-chip{
+  padding:3.5px 7.5px;border-radius:999px;font-size:10.5px;font-weight:500;cursor:pointer;
+  border:1px solid var(--tp-line);background:var(--tp-card);color:var(--tp-ink2);
+  font-family:inherit;white-space:nowrap;transition:all .14s;
+}
+.bz-preset-chip:hover{border-color:var(--tp-accent);color:var(--tp-ink)}
+.bz-preset-chip.active{background:var(--tp-accent);border-color:var(--tp-accent);color:#fff;font-weight:600}
+
+/* 4 分组胶囊 Tab */
+.bz-tune-tabs{
+  display:grid;grid-template-columns:repeat(4,1fr);gap:3px;
+  margin:0 12px 9px;padding:3px;border-radius:10px;
+  background:var(--tp-surf);border:1px solid var(--tp-line);
+}
+.bz-tune-tab{
+  position:relative;border:none;background:transparent;color:var(--tp-ink2);
+  font-size:11px;font-weight:600;font-family:inherit;padding:5px 2px;border-radius:7px;
+  cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:4px;
+  transition:all .14s;white-space:nowrap;
+}
+.bz-tune-tab:hover{color:var(--tp-ink)}
+.bz-tune-tab.active{
+  background:var(--tp-card);color:var(--tp-accent);
+  box-shadow:0 1px 4px rgba(0,0,0,.12);
+}
+.bz-tab-dot{
+  width:5px;height:5px;border-radius:50%;background:var(--tp-accent);
+  opacity:0;transform:scale(.5);transition:all .15s;
+}
+.bz-tune-tab.has-mod .bz-tab-dot{opacity:1;transform:scale(1)}
+
+/* 参数主白瓷/暗室卡 */
+.bz-tune-body{padding:0 12px 10px}
+.bz-tune-pane{
+  display:none;background:var(--tp-card);border:1px solid var(--tp-line);
+  border-radius:12px;padding:11px 12px 8px;
+}
+.bz-tune-pane.active{display:block}
+.bz-pane-hd{
+  display:flex;align-items:center;justify-content:space-between;margin-bottom:9px;
+}
+.bz-pane-hd span{font-size:11.5px;font-weight:700;color:var(--tp-ink)}
+.bz-pane-rst{
+  border:none;background:transparent;color:var(--tp-ink3);font-size:10.5px;cursor:pointer;
+  padding:2px 6px;border-radius:6px;font-family:inherit;
+}
+.bz-pane-rst:hover{background:var(--tp-surf);color:var(--tp-accent)}
+
+.bz-tune-grid-optic{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px}
+.bz-tune-grid-optic .bz-slider-item.is-wide{grid-column:1 / -1}
+
+.bz-slider-item{margin-bottom:6px}
+.bz-row{display:flex;align-items:center;justify-content:space-between;margin:0 0 3px;gap:6px}
+.bz-row span{font-size:11px;color:var(--tp-ink2);white-space:nowrap}
+.bz-row b{
+  font-size:11px;font-weight:650;color:var(--tp-ink);
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace;font-variant-numeric:tabular-nums;
+}
+.bz-row b.is-mod{color:var(--tp-accent)}
+
+.bz-lut-row{display:flex;gap:6px;align-items:center;margin:2px 0 11px}
+.bz-lut-select{
+  flex:1;min-width:0;height:28px;padding:0 8px;border-radius:8px;font-size:11.5px;font-family:inherit;
+  background:var(--tp-surf);border:1px solid var(--tp-line2);color:var(--tp-ink);outline:none;
+}
+.bz-lut-select:focus{border-color:var(--tp-accent)}
+.bz-lut-select option{background:var(--tp-card);color:var(--tp-ink)}
+.bz-lut-tip{font-size:10.5px;color:var(--tp-ink3);line-height:1.45;margin-top:4px}
+
+.bz-tune-range{-webkit-appearance:none;appearance:none;width:100%;height:16px;margin:0;background:transparent;cursor:pointer;display:block}
+.bz-tune-range::-webkit-slider-runnable-track{
+  height:4px;border-radius:999px;
+  background:linear-gradient(to right,var(--tp-accent) 0 var(--p),var(--tp-line2) var(--p) 100%);
+}
+.bz-tune-range.is-temp::-webkit-slider-runnable-track{
+  background:linear-gradient(to right,#60A5FA 0%,#94A3B8 50%,#F59E0B 100%);
+}
+.bz-tune-range.is-tint::-webkit-slider-runnable-track{
+  background:linear-gradient(to right,#22C55E 0%,#94A3B8 50%,#E879F9 100%);
+}
+.bz-tune-range::-webkit-slider-thumb{
+  -webkit-appearance:none;width:13px;height:13px;margin-top:-4.5px;border-radius:50%;
+  background:#fff;border:2px solid var(--tp-accent);box-shadow:0 1px 4px rgba(0,0,0,.32);
+  transition:transform .1s;
+}
+.bz-tune-range:hover::-webkit-slider-thumb{transform:scale(1.12)}
+.bz-tune-range.is-temp::-webkit-slider-thumb,
+.bz-tune-range.is-tint::-webkit-slider-thumb{border-color:var(--tp-ink2)}
+.bz-tune-range::-moz-range-track{height:4px;border-radius:999px;background:var(--tp-line2)}
+.bz-tune-range::-moz-range-progress{height:4px;border-radius:999px;background:var(--tp-accent)}
+.bz-tune-range::-moz-range-thumb{width:11px;height:11px;border-radius:50%;background:#fff;border:2px solid var(--tp-accent)}
+
+/* 底部操作与控制台 */
+.bz-tune-foot{display:flex;gap:8px;padding:0 12px 9px}
+.bz-btn{
+  flex:.72;height:32px;border-radius:9px;font-size:11.5px;font-weight:600;cursor:pointer;
+  border:1px solid var(--tp-line2);background:var(--tp-card);color:var(--tp-ink);
+  font-family:inherit;transition:all .14s;
+}
+.bz-btn:hover{border-color:var(--tp-accent);color:var(--tp-accent)}
+.bz-btn.main{
+  flex:1.65;background:var(--tp-cta);border-color:var(--tp-cta);color:var(--tp-cta-ink);font-weight:700;
+}
+.bz-btn.main:hover:not(:disabled){background:var(--tp-cta-hover);border-color:var(--tp-cta-hover)}
+.bz-btn.main:disabled{opacity:.65;cursor:wait}
+.bz-tune-console{
+  display:flex;align-items:center;gap:6px;padding:7px 12px;
+  background:var(--tp-console);border-top:1px solid var(--tp-line);
+  font-family:ui-monospace,'Cascadia Code',Consolas,monospace;font-size:10.5px;color:var(--tp-ink2);
+}
+.bz-tune-console-tag{color:var(--tp-accent);font-weight:700;flex-shrink:0}
+.bz-tune-msg{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.bz-split-handle{position:absolute;top:0;bottom:0;width:22px;margin-left:-11px;z-index:11;cursor:ew-resize;
+display:none;align-items:center;justify-content:center;touch-action:none;}
+.bz-split-handle::before{content:"◀▶";font-size:9px;letter-spacing:-1px;padding:3px 4px;border-radius:999px;
+background:rgba(20,22,30,.85);color:#fff;border:1px solid rgba(255,255,255,.55);box-shadow:0 2px 8px rgba(0,0,0,.45);}
+
+/* ── 全屏观看态 ── */
 .bz-video-preview:fullscreen{background:#000 !important;border:0 !important;border-radius:0 !important}
+.bz-video-preview:fullscreen > .bz-cinema-top,
+.bz-video-preview:fullscreen > .bz-cinema-drawer,
 .bz-video-preview:fullscreen > .painter-info-panel,
-.bz-video-preview:fullscreen > .bz-fold-btn,
-.bz-video-preview:fullscreen .bz-tune-btn{display:none !important}
-.bz-tune-msg{padding:0 11px 9px;font-size:10.5px;line-height:1.4;color:#8a8a92;min-height:13px}
+.bz-video-preview:fullscreen .bz-fold-btn,
+.bz-video-preview:fullscreen .bz-tune-btn,
+.bz-video-preview:fullscreen .bz-ctrl-meta{display:none !important}
 `;
     document.head.appendChild(s);
 }
@@ -858,7 +1245,11 @@ app.registerExtension({
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== "banzhangVideoCombine") return;
 
-        const CONTROLS_HEIGHT = 44;
+        const TOP_BAR_H = 38;
+        const CONTROLS_HEIGHT = 64;
+        const CONTROLS_IMAGE_H = 28;
+        const DEFAULT_NODE_W = 520;
+        const THEME_PROP = "bz_cinema_theme";
         // 固定画幅（方案 C）：画面高度恒等于「可用宽度 ÷ 画幅比」，与素材真实比例解耦。
         // 素材比例要等 metadata / 图片解码才拿得到，在那之前只能先用占位高度；而节点
         // 宽度恰恰也在这段时间里变（刷新恢复、拖拽），占位高度跟最终宽度对不上就是
@@ -946,18 +1337,30 @@ app.registerExtension({
         // 画面 flex 吃掉这段多余高度 → object-fit:contain 补成上下黑边 →
         // 表现为「画面不贴节点下边框」。与「仅画面模式折叠后底部留空白」同一类根因：
         // 模型假设某行一定存在，而不是先看它到底渲染没有。
-        function controlsH(widget) {
-            const bar = widget?.element?.querySelector(".bz-controls-bar");
-            if (!bar) return CONTROLS_HEIGHT;          // 还没建出来：先按有算，建成后 fitHeight 校正
-            return bar.style.display === "none" ? 0 : CONTROLS_HEIGHT;
+        function topBarH(node) {
+            return node._bz_video_only ? 0 : TOP_BAR_H;
         }
 
-        // 预览区总高 = 画面 + 控制条 + 详情面板 + DOM 层边距。
-        // 画面高度必须是**推导值**而不是存储值：一旦落成固定像素，节点宽度一变
-        // 黑边就立刻长回来。推导只依赖当前可用宽度（见 frameH），不依赖素材。
+        function drawerH(node, widget) {
+            if (node._bz_video_only || !node._bz_drawer_open) return 0;
+            const d = widget?.element?.querySelector(".bz-cinema-drawer");
+            return d ? (Math.ceil(d.scrollHeight) || 168) : 168;
+        }
+
+        function controlsH(widget) {
+            const bar = widget?.element?.querySelector(".bz-controls-bar");
+            if (!bar) return CONTROLS_HEIGHT;
+            if (bar.style.display === "none") return 0;
+            const main = bar.querySelector(".bz-ctrl-main");
+            if (main && main.style.display === "none") return CONTROLS_IMAGE_H;
+            return CONTROLS_HEIGHT;
+        }
+
+        // 预览区总高 = 顶栏 + 参数抽屉 + 16:9 画面 + 双行控制岛 + 详情面板 + DOM 层边距。
         function previewWantH(node, widget) {
             return Math.min(frameH(node, widget), MAX_PREVIEW_H)
-                + controlsH(widget) + (node._painter_info_h || 0) + domChrome(widget) - WIDGET_GAP;
+                + topBarH(node) + drawerH(node, widget) + controlsH(widget)
+                + (node._painter_info_h || 0) + domChrome(widget) - WIDGET_GAP;
         }
 
         // 画面可用宽度**必须实测**，不能像 VHS 那样写死 `node.size[0] - 20`：
@@ -1075,33 +1478,39 @@ app.registerExtension({
             }
         }
 
+        function hideNativeParamWidgets(node) {
+            node.widgets?.forEach(w => {
+                if (w.name === "painter_preview" || w.type === "hidden") return;
+                w.hidden = true;
+                applyWidgetHiddenLayout(w, true);
+            });
+        }
+
         // ────────────────────────────────────────────
-        // 仅画面模式：折叠所有参数控件与详情面板，只保留视频画面
+        // 仅画面模式：隐藏顶栏、抽屉与详情面板，只保留纯净画面与播控
         // 状态持久化到 properties["bz_video_only"]，刷新后保持
         // ────────────────────────────────────────────
         function applyVideoOnlyMode(node, collapsed, refitSize = true) {
             node._bz_video_only = collapsed;
             if (node.properties) node.properties["bz_video_only"] = collapsed;
-
-            node.widgets?.forEach(w => {
-                if (w.name === "painter_preview" || w.type === "hidden") return;
-                w.hidden = collapsed;
-                applyWidgetHiddenLayout(w, collapsed);
-            });
+            hideNativeParamWidgets(node);
 
             const container = node.widgets?.find(w => w.name === "painter_preview")?.element;
-            const panel = container?.querySelector(".painter-info-panel");
-            if (panel) panel.style.display = collapsed ? "none" : "";
-            // 面板进出布局后重算缓存高度：fitHeight 依赖它，隐藏时必须归零
-            applyPanelHeight(node, panel);
-            const btn = container?.querySelector(".bz-fold-btn");
-            if (btn) {
-                btn.textContent = collapsed ? "⌄" : "⌃";
-                btn.title = collapsed ? "展开参数与详情" : "折叠参数，仅显示画面";
+            if (container) {
+                container.classList.toggle("video-only", collapsed);
+                const top = container.querySelector(".bz-cinema-top");
+                const drawer = container.querySelector(".bz-cinema-drawer");
+                const panel = container.querySelector(".painter-info-panel");
+                if (top) top.hidden = collapsed;
+                if (drawer) drawer.hidden = collapsed || !node._bz_drawer_open;
+                if (panel) panel.style.display = collapsed ? "none" : "";
+                applyPanelHeight(node, panel);
+                const btn = container.querySelector(".bz-fold-btn");
+                if (btn) {
+                    btn.textContent = collapsed ? "⌄" : "⌃";
+                    btn.title = collapsed ? "退出仅画面模式" : "仅显示画面";
+                }
             }
-
-            // 参数区/详情面板显隐切换 → 预览区高度恒定不变，节点整体高矮由官方 arrange 决定
-            // （参数区隐藏则节点变矮，展开则变高，画面尺寸自始至终不动）
             if (refitSize) fitHeight(node);
         }
 
@@ -1110,13 +1519,79 @@ app.registerExtension({
         // （不是取大），拖的过程中改的值下一帧就被覆盖，只会把「一次对齐」抖成
         // 「每帧打架」，表现为拉长 → 画面不跟随 → 松手回弹。
 
+        // ────────────────────────────────────────────
+        // 累计耗时按视频文件精确落盘到 localStorage（上限 200 条）
+        // 避免未手动 Ctrl+S 就刷新网页时，工作流从旧快照恢复导致累计耗时丢失；
+        // 同时不调 graph.change()，防止触发自动排队或污染撤销栈。
+        // ────────────────────────────────────────────
+        const ELAPSED_STORE_KEY = "bz_video_elapsed_v1";
+        const ELAPSED_STORE_LIMIT = 200;
+
+        function elapsedCacheKeys(media) {
+            if (!media || typeof media !== "object") return [];
+            const keys = [];
+            const pathKey = media.src_path || media.abs_path;
+            if (typeof pathKey === "string" && pathKey.trim()) keys.push(`p:${pathKey.trim()}`);
+            if (typeof media.filename === "string" && media.filename.trim()) {
+                keys.push(`f:${media.type || "output"}|${media.subfolder || ""}|${media.filename.trim()}`);
+            }
+            return keys;
+        }
+
+        function readElapsedStore() {
+            try {
+                const raw = globalThis.localStorage?.getItem(ELAPSED_STORE_KEY);
+                const parsed = raw ? JSON.parse(raw) : null;
+                return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+            } catch (_) {
+                return {};
+            }
+        }
+
+        function saveVideoElapsed(media, elapsed) {
+            if (!elapsed || elapsed === "未记录") return;
+            const keys = elapsedCacheKeys(media);
+            if (!keys.length) return;
+            try {
+                const store = readElapsedStore();
+                for (const k of keys) {
+                    delete store[k];
+                    store[k] = elapsed;
+                }
+                const allKeys = Object.keys(store);
+                while (allKeys.length > ELAPSED_STORE_LIMIT) {
+                    delete store[allKeys.shift()];
+                }
+                globalThis.localStorage?.setItem(ELAPSED_STORE_KEY, JSON.stringify(store));
+            } catch (_) {}
+        }
+
+        function loadVideoElapsed(media) {
+            const keys = elapsedCacheKeys(media);
+            if (!keys.length) return "";
+            const store = readElapsedStore();
+            for (const k of keys) {
+                if (typeof store[k] === "string" && store[k] && store[k] !== "未记录") {
+                    return store[k];
+                }
+            }
+            return "";
+        }
+
         nodeType.prototype.onExecuted = function (message) {
             const data = message?.painter_output?.[0];
             if (data?.filename) {
-                this.properties.painter_output_cache = data;
+                const cachedData = { ...data };
+                if (cachedData.bz_et_cumulative_time && cachedData.bz_et_cumulative_time !== "未记录") {
+                    saveVideoElapsed(cachedData, cachedData.bz_et_cumulative_time);
+                } else {
+                    const restored = loadVideoElapsed(cachedData);
+                    if (restored) cachedData.bz_et_cumulative_time = restored;
+                }
+                this.properties.painter_output_cache = cachedData;
                 // 旧工作流单独保存耗时。新片缺少计时时也不能沿用上一条记录。
                 delete this.properties.bz_et_cumulative_time;
-                updateVideoPreview(this, data);
+                updateVideoPreview(this, cachedData);
                 if (message?.detail_info?.[0]) {
                     this.properties["detail_info_cache"] = message.detail_info[0];
                     updateInfoPanel(this, message.detail_info[0]);
@@ -1152,17 +1627,20 @@ app.registerExtension({
             const pn = Number(node.properties?.["bz_painter_frames"]);
             if (pf > 0) node._painter_fps = pf;
             if (pn > 0) node._painter_frames = pn;
-            // 画面高度不再从存档恢复：bz_preview_h 是「拖多高＝画面多高」时代的像素快照，
-            // 与现代节点宽度、当前视频比例都对不上，恢复它等于把黑边请回来。
-            // 现在读档后的第一帧用默认高度占位，拿到视频宽高比后 fitHeight 按真值重排。
+            // 确保悬浮影院壳体已挂载并同步参数摘要与主题
+            ensureCinemaPreview(node);
+            node._bzSyncCinemaParams?.();
+            node._bzApplyCinemaTheme?.(node.properties?.[THEME_PROP] === "light" ? "light" : "dark");
             if (node.properties?.["painter_output_cache"]) {
-                // deferred=true：恢复预览走错峰队列，不在启动早期抢连接
-                updateVideoPreview(node, node.properties["painter_output_cache"], true);
+                // 拖入视频还原场景直出预览（跳过 3s 空闲等待与 350ms 错峰排队）；
+                // 普通启动读档仍走错峰队列，不在启动早期抢连接。
+                const immediate = isVideoRestoreWindow();
+                updateVideoPreview(node, node.properties["painter_output_cache"], !immediate);
             }
             if (node.properties?.["detail_info_cache"]) {
                 updateInfoPanel(node, node.properties["detail_info_cache"]);
             }
-            // 恢复仅画面模式（隐藏参数控件与详情面板，但保留工作流里存的节点尺寸）
+            // 恢复仅画面模式（隐藏顶栏与详情面板，保留工作流里存的节点尺寸）
             if (node.properties?.["bz_video_only"]) {
                 applyVideoOnlyMode(node, true, false);
             }
@@ -1222,10 +1700,23 @@ app.registerExtension({
                 n._painter_info_collapsed = this._painter_info_collapsed;
                 n._painter_info_h = this._painter_info_h;
                 n._bz_winset = this._bz_winset;
+                n._bz_drawer_open = false;
                 记宽度(n, Math.round(Number(this.size?.[0]) || 0));
                 return n;
             };
         }
+
+        const _onNodeCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            _onNodeCreated?.apply(this, arguments);
+            ensureCinemaPreview(this);
+            const curW = Math.round(Number(this.size?.[0]) || 0);
+            if (!Number(this.properties?.[宽度属性名]) && curW < DEFAULT_NODE_W) {
+                记宽度(this, DEFAULT_NODE_W);
+                this.setSize([DEFAULT_NODE_W, this.size[1] || 380]);
+            }
+            fitHeight(this);
+        };
 
         nodeType.prototype.onConfigure = function (info) {
             // 恢复期间一律不许自动重排改尺寸：工作流里存了多大就是多大
@@ -1253,7 +1744,14 @@ app.registerExtension({
                 // 宽度观察者先断：节点已从图里摘掉，再回调 fitHeight 会去碰没有 graph 的节点
                 if (w?.element?._bzRO) { w.element._bzRO.disconnect(); w.element._bzRO = null; }
                 const v = w?.element?.querySelector("video");
-                if (v) { v._bzResetSeek?.(); v.pause(); v.removeAttribute("src"); v.load(); }
+                if (v) {
+                    v._bzGrader?.destroy?.();
+                    v._bzTuneCleanup?.();
+                    v._bzResetSeek?.();
+                    v.pause();
+                    v.removeAttribute("src");
+                    v.load();
+                }
                 const im = w?.element?.querySelector("img.bz-still");
                 if (im) im.removeAttribute("src");
             } catch (_) {}
@@ -1340,9 +1838,16 @@ app.registerExtension({
 
             const fields = parseDetailText(infoText);
 
-            // 通用计时事件可能晚到，面板与复制内容只读取当前预览绑定的值。
-            const elapsed = node.properties.painter_output_cache?.bz_et_cumulative_time
-                || node.properties.bz_et_cumulative_time || "未记录";
+            // 通用计时事件可能晚到，面板与复制内容只读取当前预览绑定的值；
+            // 若预览缓存因未保存刷新/拖入旧视频缺少耗时，再按同一视频文件精确查本地兜底表。
+            const media = node.properties.painter_output_cache;
+            const elapsed = media?.bz_et_cumulative_time
+                || loadVideoElapsed(media)
+                || node.properties.bz_et_cumulative_time
+                || "未记录";
+            if (media && !media.bz_et_cumulative_time && elapsed !== "未记录") {
+                media.bz_et_cumulative_time = elapsed;
+            }
             fields.unshift({ label: "⏱️ 累计耗时", value: elapsed });
 
             const { html, pathValue, fieldCount } = buildInfoPanelHTML(fields);
@@ -1366,83 +1871,83 @@ app.registerExtension({
                 panel = document.createElement("div");
                 panel.className = "painter-info-panel";
                 panel.style.cssText = `
-                    width:100%; background:#0c0c0c; border-top:1px solid #2a2a2a;
+                    width:100%; background:var(--vc-surf); border-top:1px solid var(--vc-line);
                     box-sizing:border-box; overflow:hidden; flex:0 0 auto;
-                    font-family:-apple-system,'Microsoft YaHei','Segoe UI',sans-serif;
-                    font-size:11px; line-height:1.4; color:#aaa;
+                    font-family:inherit; font-size:11px; line-height:1.4; color:var(--vc-ink2);
                     user-select:text;
                 `;
                 container.appendChild(panel);
             }
 
-            // --- 构建完整 HTML ---
-            const collapsed = node._painter_info_collapsed || false;
+            // 方案 C 默认折叠完整详情（保持大画幅占比），点击底行元信息或详情栏即可展开
+            if (node._painter_info_collapsed == null) node._painter_info_collapsed = true;
+            const collapsed = node._painter_info_collapsed;
             const bodyDisplay = collapsed ? "none" : "block";
             const foldIcon = collapsed ? "▸" : "▾";
+
+            // 同步刷新顶栏状态丸、打开文件夹按钮与底行精简元信息
+            const statusPill = container.querySelector(".bz-vc-status");
+            if (statusPill) {
+                statusPill.dataset.ready = "true";
+                statusPill.textContent = elapsed && elapsed !== "未记录" ? `已出片 · ${elapsed}` : "已出片";
+            }
+            const openBtn = container.querySelector(".bz-vc-open-folder");
+            if (openBtn) {
+                openBtn.disabled = !pathValue;
+                openBtn.dataset.path = pathValue || "";
+                openBtn.title = pathValue ? `打开文件夹：${pathValue}` : "暂无已保存文件";
+            }
+            const metaLeft = container.querySelector(".bz-ctrl-meta-l");
+            if (metaLeft) {
+                const findVal = (kw) => fields.find(f => f.label.includes(kw))?.value || "";
+                const res = findVal("分辨率");
+                const fps = findVal("帧率") || (node._painter_fps ? `${node._painter_fps}fps` : "");
+                const frames = findVal("帧数") || (node._painter_frames ? `${node._painter_frames}帧` : "");
+                const size = findVal("大小");
+                const brief = [res, frames, fps, size].filter(Boolean).join(" · ") || "点击查看视频详情";
+                metaLeft.textContent = brief;
+                metaLeft.title = "点击展开 / 收起完整视频详情与路径";
+            }
 
             panel.innerHTML = `
                 <style>
                     .pi-header {
                         height:${INFO_HEADER_H}px; display:flex; align-items:center;
-                        padding:0 10px; background:#141414; gap:8px;
+                        padding:0 10px; background:var(--vc-surf2); gap:7px;
                         cursor:pointer; user-select:none;
-                        border-bottom:1px solid #1f1f1f;
+                        border-bottom:1px solid var(--vc-line);
                     }
-                    .pi-header:hover { background:#1a1a1a; }
-                    .pi-fold-icon { font-size:10px; color:#666; width:14px; text-align:center; transition:transform 0.15s; }
-                    .pi-title { flex:1; font-size:12px; color:#bbb; font-weight:500; }
+                    .pi-header:hover { background:var(--vc-accent-soft); }
+                    .pi-fold-icon { font-size:10px; color:var(--vc-ink3); width:14px; text-align:center; }
+                    .pi-title { flex:1; font-size:11.5px; color:var(--vc-ink2); font-weight:600; }
                     .pi-copy-all {
-                        background:none; border:none; cursor:pointer; color:#777;
-                        font-size:14px; padding:0 2px; opacity:0.5; transition:opacity 0.15s;
+                        background:none; border:none; cursor:pointer; color:var(--vc-ink3);
+                        font-size:13px; padding:0 3px; opacity:0.7; transition:opacity 0.15s;
                     }
-                    .pi-copy-all:hover { opacity:1; color:#ccc; }
-
-                    .pi-body {
-                        padding:8px 12px; display:${bodyDisplay};
-                    }
-                    .pi-row {
-                        display:flex; align-items:baseline; padding:3px 0; gap:8px;
-                    }
-                    .pi-label {
-                        color:#777; white-space:nowrap; min-width:0; flex-shrink:0;
-                    }
-                    .pi-value {
-                        color:#ccc; font-weight:500; word-break:break-all;
-                    }
+                    .pi-copy-all:hover { opacity:1; color:var(--vc-ink); }
+                    .pi-body { padding:8px 11px; display:${bodyDisplay}; }
+                    .pi-row { display:flex; align-items:baseline; padding:2.5px 0; gap:8px; }
+                    .pi-label { color:var(--vc-ink3); white-space:nowrap; flex-shrink:0; }
+                    .pi-value { color:var(--vc-ink); font-weight:500; word-break:break-all; }
                     .pi-path-row {
-                        display:flex; align-items:center; gap:6px; padding:4px 0;
-                        margin-top:4px; border-top:1px solid #1f1f1f; padding-top:6px;
-                        font-size:10px; color:#888;
+                        display:flex; align-items:center; gap:6px; padding:5px 0 2px;
+                        margin-top:4px; border-top:1px solid var(--vc-line);
+                        font-size:10.5px; color:var(--vc-ink3);
                     }
                     .pi-path-icon { flex-shrink:0; }
-                    .pi-path-text {
-                        flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-                    }
+                    .pi-path-text { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
                     .pi-path-actions { display:flex; gap:4px; flex-shrink:0; }
                     .pi-btn {
-                        background:#1e1e1e; border:1px solid #333; border-radius:3px;
-                        color:#999; cursor:pointer; font-size:12px; padding:2px 6px;
-                        transition:all 0.12s; line-height:1;
+                        background:var(--vc-surf2); border:1px solid var(--vc-line2); border-radius:6px;
+                        color:var(--vc-ink2); cursor:pointer; font-size:11px; padding:3px 7px; line-height:1;
                     }
-                    .pi-btn:hover { background:#2a2a2a; color:#ddd; border-color:#555; }
-                    .pi-btn:active { background:#333; }
-
-                    .pi-warning {
-                        color:#f0a040; padding:3px 0; font-size:10px;
-                    }
-
-                    /* 跨浏览器滚动条 */
-                    .pi-body::-webkit-scrollbar { width:4px; }
-                    .pi-body::-webkit-scrollbar-track { background:transparent; }
-                    .pi-body::-webkit-scrollbar-thumb { background:#333; border-radius:2px; }
-                    .pi-body::-webkit-scrollbar-thumb:hover { background:#555; }
-
-                    /* 复制成功提示 */
+                    .pi-btn:hover { border-color:var(--vc-accent-line); color:var(--vc-ink); }
+                    .pi-warning { color:#f59e0b; padding:3px 0; font-size:10.5px; }
                     .pi-toast {
-                        position:absolute; bottom:40px; left:50%; transform:translateX(-50%);
-                        background:rgba(0,0,0,0.85); color:#4f4; padding:4px 12px;
-                        border-radius:4px; font-size:11px; pointer-events:none;
-                        opacity:0; transition:opacity 0.2s;
+                        position:absolute; bottom:44px; left:50%; transform:translateX(-50%);
+                        background:rgba(20,22,29,0.92); color:#a3e635; padding:4px 12px;
+                        border-radius:999px; font-size:11px; pointer-events:none;
+                        opacity:0; transition:opacity 0.2s; z-index:30;
                     }
                     .pi-toast.show { opacity:1; }
                 </style>
@@ -1456,7 +1961,7 @@ app.registerExtension({
             `;
 
             // --- 事件绑定 ---
-            bindPanelEvents(panel, node, infoText, pathValue);
+            bindPanelEvents(panel, node, infoText, pathValue, elapsed);
 
             // 唯一画面模式下隐藏整个面板（面板可能因新事件重建，需重新应用）
             panel.style.display = node._bz_video_only ? "none" : "";
@@ -1486,7 +1991,7 @@ app.registerExtension({
         // ────────────────────────────────────────────
         // 面板交互事件
         // ────────────────────────────────────────────
-        function bindPanelEvents(panel, node, infoText, pathValue) {
+        function bindPanelEvents(panel, node, infoText, pathValue, elapsed = "未记录") {
             // 折叠/展开
             const header = panel.querySelector(".pi-header");
             header.addEventListener("click", (e) => {
@@ -1573,314 +2078,880 @@ app.registerExtension({
             else setTimeout(start, 1500);
         }
 
-        function updateVideoPreview(node, data, deferred = false) {
-            if (!data?.filename) return;  // 无有效视频数据不更新预览
+        function ensureCinemaPreview(node) {
             let widget = node.widgets?.find(w => w.name === "painter_preview");
+            if (widget) return widget;
 
-            if (!widget) {
-                const container = document.createElement("div");
-                container.className = "bz-video-preview";
-                container.style = "position:relative; display:flex; flex-direction:column; background:transparent; overflow:hidden; width:100%; border-radius:0 0 8px 8px; border:1px solid #333; box-sizing:border-box;";
-                // hideOnZoom 必须显式关掉：官方 DOM 控件默认 true，画布缩小到低画质档
-                // （LOD 阈值以下）时官方层会把整个 DOM 控件隐藏（GraphView 里
-                // visible = ... && !(options.hideOnZoom && lowQuality)），表现为
-                // 「缩小画布后预览窗口整块消失」；官方图片/视频预览节点同样传 false
-                widget = node.addDOMWidget("painter_preview", "preview", container, { hideOnZoom: false });
-                attachPreviewLayout(node, widget);
+            bzInjectTuneStyle();
+            hideNativeParamWidgets(node);
 
-                const video = document.createElement("video");
-                // min-height:0 → 容器变矮时压缩画面而不是把控制条挤出容器
-                video.style = "width:100%; flex:1 1 auto; min-height:0; display:block; object-fit:contain; background:#000; cursor:pointer;";
-                video.loop = true;
-                video.muted = true;
-                // 只加载元数据+首帧，不预载全片：3 个视频合并节点同时挂时，
-                // 默认 auto 会把每路视频都解码进内存（内存高、缩放重绘卡）。
-                // 首帧由下方 loadedmetadata 后 seek(0.001) 触发。
-                video.preload = "metadata";
+            const container = document.createElement("div");
+            container.className = "bz-video-preview";
+            container.dataset.theme = node.properties?.[THEME_PROP] === "light" ? "light" : "dark";
+            for (const ev of ["pointerdown", "mousedown", "keydown"]) {
+                container.addEventListener(ev, e => e.stopPropagation());
+            }
 
-                // 点击画面 = 播放/暂停意图。挂到 video 上之外还要给海报 img 挂同一份：
-                // 缓冲释放后显示的是海报、video 是 display:none（收不到点击），
-                // 只绑 video 就会出现「点画面没反应，先点播放按钮才行」。
-                const 画面点击 = (e) => {
-                    e.preventDefault(); e.stopPropagation();
-                    if (video._bzFinishSeekThenPlay?.()) return;
-                    if (!video.getAttribute("src")) {
-                        // 解码缓冲已被空闲释放：装回再播（海报期间点画面 = 播放意图）
-                        bzEnsureVideoSrc(video, () => video.play().catch(() => {}));
-                        return;
+            // ── 1. 极简单行顶栏：导出参数摘要胶囊 + 状态丸 + 打开文件夹 + 主题切换 + 仅画面 ──
+            const topBar = document.createElement("div");
+            topBar.className = "bz-cinema-top";
+            const topL = document.createElement("div");
+            topL.className = "bz-cinema-top-l";
+            const topR = document.createElement("div");
+            topR.className = "bz-cinema-top-r";
+
+            const paramPill = document.createElement("button");
+            paramPill.type = "button";
+            paramPill.className = "bz-vc-pill";
+            paramPill.setAttribute("aria-expanded", "false");
+            paramPill.title = "点击展开 / 收起导出设置（帧率、格式、前缀、提示音、自动净化）";
+            const paramTxt = document.createElement("span");
+            paramTxt.className = "bz-vc-pill-txt";
+            const paramCaret = document.createElement("span");
+            paramCaret.textContent = "▾";
+            paramPill.append(document.createTextNode("⚙ "), paramTxt, paramCaret);
+            topL.append(paramPill);
+
+            const statusPill = document.createElement("span");
+            statusPill.className = "bz-vc-status";
+            statusPill.dataset.ready = "false";
+            statusPill.textContent = "等待出片";
+
+            const openFolderBtn = document.createElement("button");
+            openFolderBtn.type = "button";
+            openFolderBtn.className = "bz-vc-icon-btn bz-vc-open-folder";
+            openFolderBtn.textContent = "📂";
+            openFolderBtn.disabled = true;
+            openFolderBtn.title = "暂无已保存文件";
+            openFolderBtn.onclick = async (e) => {
+                e.stopPropagation();
+                const p = openFolderBtn.dataset.path;
+                if (!p) return;
+                try {
+                    await api.fetchApi("/banzhang_api/open_folder", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ path: p }),
+                    });
+                } catch (_) {}
+            };
+
+            const themeBtn = document.createElement("button");
+            themeBtn.type = "button";
+            themeBtn.className = "bz-vc-icon-btn";
+            themeBtn.title = "切换星夜暗室 / 柔光白瓷外观";
+
+            const topFoldBtn = document.createElement("button");
+            topFoldBtn.type = "button";
+            topFoldBtn.className = "bz-vc-icon-btn";
+            topFoldBtn.textContent = "⌃";
+            topFoldBtn.title = "仅显示画面（折叠顶栏与详情）";
+            topFoldBtn.onclick = (e) => {
+                e.stopPropagation();
+                applyVideoOnlyMode(node, !node._bz_video_only);
+            };
+
+            topR.append(statusPill, openFolderBtn, themeBtn, topFoldBtn);
+            topBar.append(topL, topR);
+
+            // ── 2. 导出设置折叠抽屉（双向同步原生 widgets，不改序列化契约） ──
+            const drawer = document.createElement("div");
+            drawer.className = "bz-cinema-drawer";
+            drawer.hidden = true;
+
+            const findW = (name) => node.widgets?.find(w => w.name === name);
+            const setWidgetVal = (w, val) => {
+                if (!w || w.value === val) return;
+                node.graph?.beforeChange?.();
+                w.value = val;
+                w.callback?.(val, app.canvas, node);
+                node.graph?.afterChange?.();
+                node.setDirtyCanvas?.(true, true);
+                syncCinemaParams();
+            };
+
+            const drawerSyncs = [];
+            function addDrawerField(wName, labelText, { full = false, isBool = false } = {}) {
+                const w = findW(wName);
+                if (!w) return;
+                if (isBool) {
+                    const lb = document.createElement("label");
+                    lb.className = "bz-vc-toggle";
+                    const cb = document.createElement("input");
+                    cb.type = "checkbox";
+                    cb.className = "bz-vc-switch";
+                    cb.onchange = () => setWidgetVal(w, cb.checked);
+                    lb.append(cb, document.createTextNode(labelText));
+                    drawerSyncs.push(() => { cb.checked = Boolean(w.value); });
+                    return lb;
+                }
+                const box = document.createElement("label");
+                box.className = "bz-vc-fld" + (full ? " full" : "");
+                const sp = document.createElement("span");
+                sp.textContent = labelText;
+                let ctrl;
+                if (Array.isArray(w.options?.values)) {
+                    ctrl = document.createElement("select");
+                    for (const v of w.options.values) {
+                        const opt = document.createElement("option");
+                        opt.value = String(v);
+                        opt.textContent = String(v);
+                        ctrl.append(opt);
                     }
-                    if (video.paused) video.play();
-                    else video.pause();
+                    ctrl.onchange = () => setWidgetVal(w, ctrl.value);
+                } else {
+                    ctrl = document.createElement("input");
+                    const isNum = typeof w.value === "number" || wName.includes("帧率");
+                    ctrl.type = isNum ? "number" : "text";
+                    if (isNum) {
+                        ctrl.min = String(w.options?.min ?? 1);
+                        ctrl.max = String(w.options?.max ?? 240);
+                        ctrl.step = String(w.options?.step ?? 0.01);
+                    } else if (wName.includes("路径")) {
+                        ctrl.placeholder = "留空则保存到默认 output 目录";
+                    }
+                    ctrl.onchange = () => {
+                        if (isNum) {
+                            const n = ctrl.valueAsNumber;
+                            if (Number.isFinite(n)) setWidgetVal(w, n);
+                            else syncCinemaParams();
+                        } else {
+                            setWidgetVal(w, ctrl.value);
+                        }
+                    };
+                    ctrl.onkeydown = (e) => { if (e.key === "Enter") { ctrl.onchange(); ctrl.blur(); } };
+                }
+                drawerSyncs.push(() => { ctrl.value = String(w.value ?? ""); });
+                box.append(sp, ctrl);
+                drawer.append(box);
+                return box;
+            }
+
+            addDrawerField("📼 视频格式", "视频格式");
+            addDrawerField("⏱️ 帧率", "帧率 (FPS)");
+            addDrawerField("🏷️ 文件前缀", "文件前缀");
+            addDrawerField("🔔 提示音文件", "出片提示音");
+            addDrawerField("📂 自定义保存路径", "自定义保存路径（可选）", { full: true });
+            const toggleRow = document.createElement("div");
+            toggleRow.className = "bz-vc-toggles";
+            const tMeta = addDrawerField("💾 保存元数据", "保存工作流元数据", { isBool: true });
+            const tPurge = addDrawerField("🧹 出片后自动净化", "出片后自动净化显存", { isBool: true });
+            if (tMeta) toggleRow.append(tMeta);
+            if (tPurge) toggleRow.append(tPurge);
+            if (toggleRow.childElementCount) drawer.append(toggleRow);
+
+            function syncCinemaParams() {
+                drawerSyncs.forEach(fn => fn());
+                const fmtRaw = String(findW("📼 视频格式")?.value || "MP4");
+                const fmtShort = fmtRaw.replace(/\s*\(([^/)]+).*?\)/, " $1").trim();
+                const fpsVal = findW("⏱️ 帧率")?.value ?? 24;
+                const purgeOn = findW("🧹 出片后自动净化")?.value !== false;
+                paramTxt.textContent = `${fmtShort} · ${fpsVal}fps${purgeOn ? " · 自动净化" : ""}`;
+            }
+            node._bzSyncCinemaParams = syncCinemaParams;
+            syncCinemaParams();
+
+            paramPill.onclick = (e) => {
+                e.stopPropagation();
+                node._bz_drawer_open = !node._bz_drawer_open;
+                drawer.hidden = !node._bz_drawer_open;
+                paramPill.setAttribute("aria-expanded", String(node._bz_drawer_open));
+                paramCaret.textContent = node._bz_drawer_open ? "▴" : "▾";
+                if (node._bz_drawer_open) syncCinemaParams();
+                fitHeight(node);
+            };
+
+            // ── 3. 核心 16:9 纯黑审片视口（视频 + 海报 + 空态） ──
+            const stage = document.createElement("div");
+            stage.className = "bz-cinema-stage";
+
+            const emptyBox = document.createElement("div");
+            emptyBox.className = "bz-cinema-empty";
+            emptyBox.innerHTML = `<div class="bz-cinema-empty-ico">🎬</div><b>等待出片预览</b><span>连接图像或视频运行后，可实时播放、逐帧微调与无损调色</span>`;
+
+            const video = document.createElement("video");
+            video.style.display = "none";
+            video.loop = true;
+            video.muted = true;
+            video.preload = "metadata";
+
+            const 画面点击 = (e) => {
+                e.preventDefault(); e.stopPropagation();
+                if (video._bzFinishSeekThenPlay?.()) return;
+                if (!video.getAttribute("src") || video._bzRestoring) {
+                    bzEnsureVideoSrc(video, () => video.play().catch(() => {}));
+                    return;
+                }
+                if (video.paused) video.play().catch(() => {});
+                else video.pause();
+            };
+            video.onclick = 画面点击;
+            video._bzToggle = 画面点击;
+
+            // ── 4. 底部双行悬浮控制岛 ──
+            const bar = document.createElement("div");
+            bar.className = "bz-controls-bar";
+            const ctrlMain = document.createElement("div");
+            ctrlMain.className = "bz-ctrl-main";
+            const ctrlMeta = document.createElement("div");
+            ctrlMeta.className = "bz-ctrl-meta";
+            const metaLeft = document.createElement("span");
+            metaLeft.className = "bz-ctrl-meta-l";
+            metaLeft.textContent = "等待视频元数据…";
+            metaLeft.onclick = (e) => {
+                e.stopPropagation();
+                const hdr = container.querySelector('.painter-info-panel [data-action="toggle-fold"]');
+                hdr?.click();
+            };
+            const metaRight = document.createElement("span");
+            metaRight.className = "bz-ctrl-meta-r";
+            metaRight.textContent = "原色无滤镜";
+            ctrlMeta.append(metaLeft, metaRight);
+
+            const playBtn = document.createElement("button");
+            playBtn.type = "button";
+            playBtn.className = "bz-ctrl-play";
+            playBtn.textContent = "▶";
+            playBtn.title = "播放 / 暂停";
+            video._bzPlayBtn = playBtn;
+
+            const prevBtn = document.createElement("button");
+            prevBtn.type = "button";
+            prevBtn.className = "bz-ctrl-step";
+            prevBtn.textContent = "◀";
+            prevBtn.title = "上一帧";
+            prevBtn.onclick = (e) => { e.stopPropagation(); video._bzStepFrame?.(-1); };
+
+            const nextBtn = document.createElement("button");
+            nextBtn.type = "button";
+            nextBtn.className = "bz-ctrl-step";
+            nextBtn.textContent = "▶";
+            nextBtn.title = "下一帧";
+            nextBtn.onclick = (e) => { e.stopPropagation(); video._bzStepFrame?.(1); };
+
+            const seek = document.createElement("input");
+            seek.type = "range"; seek.min = 0; seek.max = 100; seek.step = "any"; seek.value = 0;
+            seek.className = "bz-ctrl-seek";
+            seek.setAttribute("aria-label", "视频播放位置");
+
+            const timeText = document.createElement("span");
+            timeText.className = "bz-ctrl-time";
+            timeText.textContent = "0:00 / 0:00";
+
+            const muteBtn = document.createElement("button");
+            muteBtn.type = "button";
+            muteBtn.className = "bz-ctrl-btn";
+            muteBtn.textContent = "🔇";
+            muteBtn.title = "静音 / 开启声音";
+
+            video.onplay = () => {
+                video._bzResetSeek?.();
+                bzCancelRelease(video);
+                bzShowFrame(video, true);
+                playBtn.textContent = "⏸";
+            };
+            video.onpause = () => {
+                playBtn.textContent = "▶";
+                if (video._bzReleased || video._bzScrubbing || video._bzRestoring || window.VideoSyncController?.enabled) return;
+                // 暂停后仅排 20 秒空闲释放，不再立刻拔掉 src 销毁解码器（避免 2.8K/5K 反复冷启卡死）
+                bzScheduleRelease(video);
+            };
+
+            playBtn.onclick = (e) => {
+                e.stopPropagation();
+                if (video._bzFinishSeekThenPlay?.()) return;
+                if (!video.getAttribute("src") || video._bzRestoring) {
+                    bzEnsureVideoSrc(video, () => video.play().catch(() => {}));
+                    return;
+                }
+                video.paused ? video.play().catch(() => {}) : video.pause();
+            };
+
+            bzInstallPreviewSeek(node, video, seek, timeText);
+
+            muteBtn.onclick = (e) => {
+                e.stopPropagation();
+                video.muted = !video.muted;
+                muteBtn.textContent = video.muted ? "🔇" : "🔊";
+                if (!video.muted && video.volume === 0) video.volume = 1.0;
+            };
+
+            // WebGL2 实时电影调色渲染器（按需懒初始化，零调色时零 GPU 占用）
+            const grader = new BzWebGLGrader(stage, video);
+            video._bzGrader = grader;
+
+            // 分屏滑杆拖拽手柄（左原片 / 右调色）
+            const splitHandle = document.createElement("div");
+            splitHandle.className = "bz-split-handle";
+            splitHandle.title = "左右拖动对比原片与调色效果";
+            let _splitRatio = -1; // -1 表示关闭分屏，0..1 表示分割线位置
+            function updateSplitHandlePos() {
+                if (_splitRatio < 0 || !grader.canvas || grader.canvas.style.display === "none") {
+                    splitHandle.style.display = "none";
+                    return;
+                }
+                const cw = parseFloat(grader.canvas.style.width) || 0;
+                const cl = parseFloat(grader.canvas.style.left) || 0;
+                if (cw <= 2) { splitHandle.style.display = "none"; return; }
+                splitHandle.style.display = "flex";
+                splitHandle.style.left = Math.round(cl + cw * _splitRatio) + "px";
+                splitHandle.style.top = grader.canvas.style.top || "0px";
+                splitHandle.style.height = grader.canvas.style.height || "100%";
+            }
+            splitHandle.addEventListener("pointerdown", (e) => {
+                e.preventDefault(); e.stopPropagation();
+                try { splitHandle.setPointerCapture(e.pointerId); } catch (_) {}
+                const onMove = (ev) => {
+                    if (!grader.canvas) return;
+                    const rect = grader.canvas.getBoundingClientRect();
+                    if (rect.width <= 2) return;
+                    _splitRatio = Math.max(0.02, Math.min(0.98, (ev.clientX - rect.left) / rect.width));
+                    grader.setSplit(_splitRatio);
+                    updateSplitHandlePos();
                 };
-                video.onclick = 画面点击;
-                video._bzToggle = 画面点击;
+                const onUp = () => {
+                    splitHandle.removeEventListener("pointermove", onMove);
+                    splitHandle.removeEventListener("pointerup", onUp);
+                    splitHandle.removeEventListener("pointercancel", onUp);
+                };
+                splitHandle.addEventListener("pointermove", onMove);
+                splitHandle.addEventListener("pointerup", onUp);
+                splitHandle.addEventListener("pointercancel", onUp);
+            });
 
-                const bar = document.createElement("div");
-                bar.className = "bz-controls-bar";
-                // flex:0 0 固定 → 控制条永不参与压缩，任何高度下都完整可见
-                // position:relative 让饱和度弹窗以控制条为定位参照，稳稳浮在时间轴正上方
-                // overflow 必须是 visible：设成 hidden 会把饱和度弹窗裁进 44px 高的控制条里
-                // （且 overflow-x/y 一 hidden 一 visible 时，浏览器会把 visible 算成 auto，同样裁剪）
-                bar.style = `position:relative; flex:0 0 ${CONTROLS_HEIGHT}px; height:${CONTROLS_HEIGHT}px; display:flex; align-items:center; background:rgba(20,20,20,0.95); padding:0 12px; gap:10px; color:#eee; font-size:13px; border-top:1px solid #333; box-sizing:border-box; overflow:visible; width:100%;`;
+            const tuneBtn = document.createElement("button");
+            tuneBtn.type = "button";
+            tuneBtn.className = "bz-ctrl-btn accent bz-tune-btn";
+            tuneBtn.textContent = "🎨 调色";
+            tuneBtn.title = "电影级实时调色台：一级校色 / .cube 3D LUT / 35mm 胶片质感 / 光学氛围（WebGL2 实时预览，直接烘焙本地成片）";
 
-                const playBtn = document.createElement("button");
-                // 预览从不自动播放（muted 自动播放会让每个节点都变成一路无限解码），
-                // 初始就是暂停态，图标必须是 ▶️；真正在播时由 bzShowFrame 统一刷成 ⏸️
-                playBtn.innerText = "▶️";
-                playBtn.style = "background:none; border:none; cursor:pointer; font-size:18px; padding:0; display:flex; align-items:center; flex-shrink:0;";
-                video._bzPlayBtn = playBtn;
+            video._bz = bzTuneDefaults();
+            if (node.properties?.bz_preview_tune) {
+                BZ_TUNE_FLAT.forEach(r => {
+                    if (node.properties.bz_preview_tune[r.k] != null) {
+                        video._bz[r.k] = node.properties.bz_preview_tune[r.k];
+                    }
+                });
+            }
+            Object.entries(BZ_TUNE_LEGACY).forEach(([oldKey, k]) => {
+                const v = node.properties?.[oldKey];
+                if (v != null) video._bz[k] = v;
+            });
+            video._bzBase = { ...video._bz };
+            video._bzViewingBaked = false;
 
-                const seek = document.createElement("input");
-                seek.type = "range"; seek.min = 0; seek.max = 100; seek.step = "any"; seek.value = 0;
-                seek.setAttribute("aria-label", "视频播放位置");
-                seek.style = "flex:1; cursor:pointer; height:4px; accent-color:#666; background:#333; border-radius:2px; appearance:none; outline:none; min-width:0; margin:0;";
+            function persistTune() {
+                if (!node.properties) node.properties = {};
+                node.properties.bz_preview_tune = { ...video._bz };
+            }
 
-                const timeText = document.createElement("span");
-                timeText.innerText = "0:00";
-                timeText.style = "font-family:'Consolas',monospace; min-width:35px; text-align:center; color:#aaa; font-size:12px; flex-shrink:0;";
-
-                const muteBtn = document.createElement("button");
-                muteBtn.innerText = "🔇";
-                muteBtn.style = "background:none; border:none; cursor:pointer; font-size:18px; padding:0; display:flex; align-items:center; flex-shrink:0;";
-
-                video.onplay = () => {
-                    video._bzResetSeek?.();
-                    bzCancelRelease(video);
+            // 烘焙完成后若用户继续调参或对比，自动无缝切回原始母版并保留当前播放进度，
+            // 彻底消除「调低参数预览不回退」与「对比原片漂移」问题。
+            function ensureMasterForLivePreview() {
+                if (!video._bzViewingBaked || !video._bzMaster) return;
+                const keepTime = video.currentTime || 0;
+                const wasPlaying = !video.paused && !video.ended;
+                video._bzViewingBaked = false;
+                video._bzBase = bzTuneDefaults();
+                const masterUrl = api.apiURL(`/banzhang_api/video_file?path=${encodeURIComponent(video._bzMaster)}&t=${Date.now()}`);
+                bzSetVideoSrc(video, masterUrl);
+                const restoreTime = () => {
+                    try { video.currentTime = Math.min(keepTime, Math.max(0, (video.duration || keepTime) - 0.04)); } catch (_) {}
                     bzShowFrame(video, true);
-                    playBtn.innerText = "⏸️";
-                };
-                video.onpause = () => {
-                    playBtn.innerText = "▶️";
-                    if (video._bzReleased || video._bzScrubbing || window.VideoSyncController?.enabled) return;
-                    bzReleaseVideoBuffer(video);   // 停下就交还解码缓冲，画面由当前帧顶着
-                };
-
-                playBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    if (video._bzFinishSeekThenPlay?.()) return;
-                    if (!video.getAttribute("src")) { bzEnsureVideoSrc(video, () => video.play().catch(() => {})); return; }
-                    video.paused ? video.play() : video.pause();
-                };
-
-                bzInstallPreviewSeek(node, video, seek, timeText);
-
-                muteBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    video.muted = !video.muted;
-                    muteBtn.innerText = video.muted ? "🔇" : "🔊";
-                    if (!video.muted && video.volume === 0) video.volume = 1.0;
-                };
-
-                // ── 对比按钮：按住 = 「调色台点了重置」状态的画面（上次成片原样，无滤镜叠加），
-                //    松开 = 恢复当前调色预览（改动量重新叠回；改动量为零时保持干净，不会双重调色）──
-                const cmpBtn = document.createElement("button");
-                cmpBtn.innerText = "👁";
-                cmpBtn.title = "按住对比：显示成片原样（重置状态画面），松开恢复当前调色预览";
-                cmpBtn.style = "background:none; border:none; cursor:pointer; font-size:16px; padding:0; display:flex; align-items:center; flex-shrink:0; opacity:0.85; border-radius:4px;";
-                let _cmpOn = false;
-                function setCompare(on) {
-                    if (_cmpOn === on) return;   // pointerup 与 lostpointercapture 会连发，去重
-                    _cmpOn = on;
-                    cmpBtn.style.background = on ? "rgba(255,255,255,0.18)" : "none";
-                    if (on) {
-                        // 按住：干净成片画面——调色已烧进像素，滤镜必须全部摘掉
-                        clearFilter();
-                    } else {
-                        // 松开：恢复当前调色预览（基线增量模型下天然安全）
-                        refreshFilter();
-                    }
-                }
-                // pointer capture：按住后拖出按钮再松开也能正确复位（比 mouseleave 可靠）
-                cmpBtn.addEventListener("pointerdown", (e) => {
-                    e.preventDefault(); e.stopPropagation();
-                    try { cmpBtn.setPointerCapture(e.pointerId); } catch (_) {}
-                    setCompare(true);
-                });
-                cmpBtn.addEventListener("pointerup", (e) => { e.stopPropagation(); setCompare(false); });
-                cmpBtn.addEventListener("pointercancel", () => setCompare(false));
-                cmpBtn.addEventListener("lostpointercapture", () => setCompare(false));
-
-                // ── 饱和度：CSS 滤镜实时生效，零重编码 ──
-                const tuneBtn = document.createElement("button");
-                tuneBtn.className = "bz-tune-btn";
-                tuneBtn.innerText = "🎨";
-                tuneBtn.title = "调色台：饱和度 / 泛光 / 柔雾 / 暖晕（拖动实时预览，点「应用并导出」直接写入本地视频）";
-                tuneBtn.style = "background:none; border:none; cursor:pointer; font-size:16px; padding:0; display:flex; align-items:center; flex-shrink:0;";
-
-                bzInjectTuneStyle();
-
-                // 预览参数初值 = 出厂默认：节点已不再烧入调色，成片就是母版原色
-                video._bz = bzTuneDefaults();
-                // 上次在调色台调过的值存在节点属性里，恢复它，别让用户白调
-                if (node.properties?.bz_preview_tune) {
-                    BZ_TUNE_FLAT.forEach(r => {
-                        video._bz[r.k] = node.properties.bz_preview_tune[r.k] ?? video._bz[r.k];
-                    });
-                }
-                // 兼容上一版存在节点属性里的旧字段
-                Object.entries(BZ_TUNE_LEGACY).forEach(([oldKey, k]) => {
-                    const v = node.properties?.[oldKey];
-                    if (v != null) video._bz[k] = v;
-                });
-                // 「基线增量」模型的基线：当前缓存成片里烧入的参数（节点不调色时即出厂默认）。
-                // 滑条=基线时改动量为零、滤镜为空，预览与成片一致；拖滑条只叠加改动量
-                video._bzBase = { ...video._bz };
-
-                // 面板挂到 body：留在节点里会被画布裁掉，也做不到贴到节点旁边
-                const tunePop = document.createElement("div");
-                tunePop.className = "bz-tune-panel";
-                tunePop.style.display = "none";
-                tunePop.innerHTML = `
-                    <div class="bz-tune-head">
-                        <span style="font-size:13px">🎨</span>
-                        <b>调色台</b>
-                        <button class="bz-tune-x" data-role="close" title="关闭">✕</button>
-                    </div>
-                    <div class="bz-tune-body">
-                        ${BZ_TUNE_SPEC.map(g => `
-                        <div class="bz-grp">
-                            <div class="bz-grp-t"><i style="background:${g.c}"></i>${g.g}<u></u></div>
-                            ${g.rows.map(r => `
-                            <div class="bz-row"><span>${r.label}</span><b data-role="v-${r.k}" style="color:${g.c}"></b></div>
-                            <input class="bz-tune-range" data-role="r-${r.k}" type="range"
-                                   min="${r.min}" max="${r.max}" step="${r.step || 1}" style="--c:${g.c}">
-                            `).join("")}
-                        </div>`).join("")}
-                    </div>
-                    <div class="bz-tune-foot">
-                        <button class="bz-btn" data-role="reset" title="恢复出厂默认">重置</button>
-                        <button class="bz-btn main" data-role="apply" title="把当前调色直接写进本地视频，不经过 ComfyUI 运行队列">应用并导出</button>
-                    </div>
-                    <div class="bz-tune-msg" data-role="msg"></div>
-                `;
-                document.body.appendChild(tunePop);
-
-                const tuneUI = {};
-                BZ_TUNE_FLAT.forEach(r => {
-                    tuneUI[r.k] = {
-                        spec: r,
-                        valEl: tunePop.querySelector(`[data-role="v-${r.k}"]`),
-                        rangeEl: tunePop.querySelector(`[data-role="r-${r.k}"]`),
-                    };
-                });
-
-                function showMsg(text, color) {
-                    const m = tunePop.querySelector('[data-role="msg"]');
-                    m.textContent = text;
-                    m.style.color = color;
-                }
-
-                // 面板底部常显当前调色数值（= 点「应用并导出」最终会写进视频的那套值）
-                function syncTuneMsg() {
-                    const g = (k) => video._bz?.[k] ?? 0;
-                    showMsg(`当前 饱和 ${Math.round(g("sat") * 100)}% · 泛光 ${Math.round(g("bloom") * 100)}%`
-                          + ` · 柔雾 ${Math.round(g("soft") * 100)}% · 暖晕 ${Math.round(g("warm") * 100)}%`, "#8a8a92");
-                }
-
-                // 预览被改过但还没「应用并导出」时，用醒目的黄字提醒：不导出，成片不会变
-                let _dirty = false;
-                function markUnsaved(on = true) {
-                    _dirty = on;
-                    if (on) {
-                        showMsg("⚠️ 预览 = 当前成片画面 + 本次改动量的近似叠加；点「应用并导出」后预览即与成片一致", "#f0c674");
-                    } else {
-                        syncTuneMsg();
-                    }
-                }
-
-                // ── 调色预览：「基线增量」模型 ──
-                // 预览源是已烧入基线参数的成片，滤镜只能叠加「滑条相对基线的改动量」：
-                // 滑条=基线 → 增量为零 → 滤镜为空 → 预览与成片逐像素一致（双重调色的根治方案）；
-                // 拖滑条 → 只把改动量叠上去，实时看到「这次调了多少」。只影响预览，绝不写节点控件。
-                function refreshFilter() {
-                    const cur = video._bz || bzTuneDefaults();
-                    const base = video._bzBase;
-                    const d = base ? {
-                        sat: cur.sat / Math.max(0.05, base.sat || 1),   // 饱和度用比值，升/降都能近似
-                        bloom: Math.max(0, cur.bloom - (base.bloom || 0)),
-                        warm: Math.max(0, cur.warm - (base.warm || 0)),
-                        soft: Math.max(0, cur.soft - (base.soft || 0)),
-                        haze: Math.max(0, cur.haze - (base.haze || 0)),
-                    } : {
-                        sat: cur.sat, bloom: cur.bloom, warm: cur.warm, soft: cur.soft, haze: cur.haze,
-                    };
-                    const f = bzFilterCss(node.id, {
-                        ...d,
-                        bloomThr: cur.bloomThr, bloomRad: cur.bloomRad,
-                        warmThr: cur.warmThr, warmRad: cur.warmRad,
-                        softRad: cur.softRad,
-                        width: video.clientWidth || video.videoWidth || 400,
-                    });
-                    video.style.filter = f;
-                    // 只有真有滤镜内容才算「叠加改动量」状态（改动量为零时 f 是空串）
-                    video._bzFilterOn = !!f;
-                    const still = widget.element.querySelector("img.bz-still");
-                    if (still) still.style.filter = f;
-                }
-
-                // 新成片到达时必须清滤镜：调色已经烧进视频像素里，再叠一遍就是双重调色
-                // ——这正是「节点预览比播放器里的成片浓一倍」的根源。清掉后预览与成片一致，
-                // 只有用户在调色台里改动参数时才重新叠滤镜做「改动量预览」。
-                function clearFilter() {
-                    video.style.filter = "";
-                    video._bzFilterOn = false;
-                    const still = widget.element.querySelector("img.bz-still");
-                    if (still) still.style.filter = "";
-                }
-                // 换源分支在闭包外执行，把清理函数挂到 video 元素上供其调用
-                video._bzClearFilter = clearFilter;
-
-                function syncRow(k) {
-                    const { spec, valEl, rangeEl } = tuneUI[k];
-                    const v = video._bz[k];
-                    valEl.textContent = spec.scale === 1 ? String(v) : Math.round(v * spec.scale) + spec.unit;
-                    rangeEl.value = String(v * spec.scale);
-                    rangeEl.style.setProperty("--p", ((v * spec.scale - spec.min) / (spec.max - spec.min) * 100).toFixed(1) + "%");
-                }
-
-                // 改任一参数：只更新预览画面 + 面板数字，绝不写节点控件
-                function setTune(k, v) {
-                    video._bz[k] = v;
-                    syncRow(k);
                     refreshFilter();
-                    markUnsaved();
-                }
+                    if (wasPlaying) video.play().catch(() => {});
+                };
+                if (video.readyState >= 1) restoreTime();
+                else video.addEventListener("loadedmetadata", restoreTime, { once: true });
+            }
 
-                BZ_TUNE_FLAT.forEach(r => {
-                    tuneUI[r.k].rangeEl.addEventListener("input", (e) => {
-                        e.stopPropagation();
-                        setTune(r.k, parseFloat(e.target.value) / r.scale);
-                    });
+            const TAB_SHORT_NAMES = {
+                primary: "曝光与色彩",
+                lut: "3D LUT",
+                film: "电影质感",
+                optic: "光学氛围",
+            };
+            const tunePop = document.createElement("div");
+            tunePop.className = "bz-tune-panel";
+            tunePop.dataset.theme = container.dataset.theme;
+            tunePop.style.display = "none";
+            tunePop.innerHTML = `
+                <div class="bz-tune-head" title="拖动顶栏可自由摆放；双击贴回节点旁">
+                    <div class="bz-tune-title-wrap">
+                        <span style="font-size:14px;line-height:1">🎬</span>
+                        <b>电影调色台</b>
+                        <span class="bz-tune-live">LIVE</span>
+                    </div>
+                    <button class="bz-tune-mini" data-role="bypass" title="按住瞬间查看原片，松手恢复调色">👁 原片</button>
+                    <button class="bz-tune-mini" data-role="split" title="开关分屏对比滑杆（左原片 / 右调色）">◧ 分屏</button>
+                    <button class="bz-tune-mini" data-role="copy" title="复制当前调色参数">复制</button>
+                    <button class="bz-tune-mini" data-role="paste" title="粘贴调色参数到本节点">粘贴</button>
+                    <button class="bz-tune-x" data-role="close" title="关闭">✕</button>
+                </div>
+                <div class="bz-preset-bar" data-role="presets">
+                    ${BZ_PRESETS.map(p => `<button class="bz-preset-chip" data-preset="${p.id}" title="${p.desc}">${p.name}</button>`).join("")}
+                </div>
+                <div class="bz-tune-tabs" data-role="tabs">
+                    ${BZ_TUNE_SPEC.map((g, i) => `
+                        <button class="bz-tune-tab${i === 0 ? " active" : ""}" data-tab="${g.id}">
+                            <span>${TAB_SHORT_NAMES[g.id] || g.g}</span>
+                            <i class="bz-tab-dot"></i>
+                        </button>
+                    `).join("")}
+                </div>
+                <div class="bz-tune-body">
+                    ${BZ_TUNE_SPEC.map((g, i) => `
+                    <div class="bz-tune-pane${i === 0 ? " active" : ""}" data-pane="${g.id}">
+                        <div class="bz-pane-hd">
+                            <span>${g.g}</span>
+                            <button class="bz-pane-rst" data-rst-grp="${g.id}" title="仅归零本组参数">本组归零</button>
+                        </div>
+                        <div class="${g.id === "optic" ? "bz-tune-grid-optic" : ""}">
+                        ${g.rows.map(r => r.type === "lut" ? `
+                            <div class="bz-row"><span>${r.label}</span><b data-role="v-${r.k}">关闭</b></div>
+                            <div class="bz-lut-row">
+                                <select class="bz-lut-select" data-role="r-${r.k}"><option value="">关闭 (无 LUT)</option></select>
+                                <button class="bz-tune-mini" data-role="lut-refresh" title="重新扫描 luts/ 目录">↻ 刷新</button>
+                            </div>
+                        ` : `
+                            <div class="bz-slider-item${r.k === "haze" ? " is-wide" : ""}">
+                                <div class="bz-row"><span>${r.label}</span><b data-role="v-${r.k}"></b></div>
+                                <input class="bz-tune-range${r.k === "temp" ? " is-temp" : (r.k === "tint" ? " is-tint" : "")}" data-role="r-${r.k}" type="range" title="双击滑条可单项归零"
+                                       min="${r.min}" max="${r.max}" step="${r.step || 1}">
+                            </div>
+                        `).join("")}
+                        </div>
+                        ${g.id === "lut" ? `<div class="bz-lut-tip">将标准 .cube 电影 LUT 放入插件目录 luts/ 后点刷新即可实时 3D 渲染与 1:1 烘焙导出。</div>` : ""}
+                    </div>`).join("")}
+                </div>
+                <div class="bz-tune-foot">
+                    <button class="bz-btn" data-role="reset" title="恢复全部出厂默认">重置</button>
+                    <button class="bz-btn main" data-role="apply" title="把当前调色直接写进本地视频，不经过 ComfyUI 运行队列">✦ 应用并烘焙导出</button>
+                </div>
+                <div class="bz-tune-console">
+                    <span class="bz-tune-console-tag">&gt;_</span>
+                    <span class="bz-tune-msg" data-role="msg"></span>
+                </div>
+            `;
+            document.body.appendChild(tunePop);
+
+            // 拦截浮窗内滚轮，防止滚动调色盘时误缩放 ComfyUI 画布
+            tunePop.addEventListener("wheel", (e) => { e.stopPropagation(); }, { passive: true });
+
+            // 4 分组 Tab 切换
+            tunePop.querySelectorAll("[data-tab]").forEach(tabBtn => {
+                tabBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    const id = tabBtn.dataset.tab;
+                    tunePop.querySelectorAll("[data-tab]").forEach(b => b.classList.toggle("active", b.dataset.tab === id));
+                    tunePop.querySelectorAll("[data-pane]").forEach(p => p.classList.toggle("active", p.dataset.pane === id));
                 });
+            });
 
-                // ── 贴到节点旁边：DOM 小部件浮在画布上层，节点在被缩放/平移的画布里，
-                // 只能按画布变换换算屏幕坐标；右边放不下就贴左边。画布一动就跟着走 ──
+            // 单组归零
+            tunePop.querySelectorAll("[data-rst-grp]").forEach(rstBtn => {
+                rstBtn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    const gid = rstBtn.dataset.rstGrp;
+                    const grp = BZ_TUNE_SPEC.find(x => x.id === gid);
+                    if (!grp) return;
+                    ensureMasterForLivePreview();
+                    const defs = bzTuneDefaults();
+                    grp.rows.forEach(r => {
+                        video._bz[r.k] = defs[r.k];
+                        syncRow(r.k);
+                    });
+                    flushPersistTune();
+                    clearPresetActive();
+                    if (gid === "lut") grader.setLut("", null);
+                    refreshFilter(false);
+                    syncTabDots();
+                    markUnsaved(isTuneActive(video._bz));
+                });
+            });
+
+            function applyCinemaTheme(mode) {
+                const isLight = mode === "light";
+                const val = isLight ? "light" : "dark";
+                container.dataset.theme = val;
+                tunePop.dataset.theme = val;
+                themeBtn.textContent = isLight ? "☾ 暗室" : "☀ 白瓷";
+            }
+            node._bzApplyCinemaTheme = applyCinemaTheme;
+            applyCinemaTheme(container.dataset.theme);
+            themeBtn.onclick = (e) => {
+                e.stopPropagation();
+                const next = container.dataset.theme === "light" ? "dark" : "light";
+                if (node.properties) node.properties[THEME_PROP] = next;
+                applyCinemaTheme(next);
+                node.setDirtyCanvas?.(true, true);
+            };
+
+            const tuneUI = {};
+            BZ_TUNE_FLAT.forEach(r => {
+                tuneUI[r.k] = {
+                    spec: r,
+                    valEl: tunePop.querySelector(`[data-role="v-${r.k}"]`),
+                    rangeEl: tunePop.querySelector(`[data-role="r-${r.k}"]`),
+                };
+            });
+
+            async function populateLutSelect(force = false) {
+                const sel = tuneUI.lut?.rangeEl;
+                if (!sel) return;
+                const list = await bzFetchLutList(force);
+                const cur = video._bz.lut || "";
+                sel.innerHTML = `<option value="">关闭 (无 LUT)</option>`
+                    + list.map(f => `<option value="${f.replace(/"/g, "&quot;")}">${f}</option>`).join("");
+                if (cur && !list.includes(cur)) {
+                    const opt = document.createElement("option");
+                    opt.value = cur;
+                    opt.textContent = cur + " (未找到)";
+                    sel.appendChild(opt);
+                }
+                sel.value = cur;
+            }
+
+            async function ensureActiveLutLoaded() {
+                const name = video._bz?.lut || "";
+                if (!name) {
+                    grader.setLut("", null);
+                    return;
+                }
+                const meta = await bzLoadLutMeta(name);
+                if (video._bz?.lut === name) {
+                    grader.setLut(name, meta);
+                    if (!meta) showMsg(`⚠️ LUT 文件解析失败或不存在：${name}`, "#f0a0a0");
+                }
+            }
+
+            function showMsg(text, color) {
+                const m = tunePop.querySelector('[data-role="msg"]');
+                m.textContent = text;
+                m.style.color = color;
+            }
+
+            function syncTuneSummary() {
+                const t = video._bz || bzTuneDefaults();
+                if (!isTuneActive(t)) {
+                    metaRight.textContent = "原色无滤镜";
+                    return;
+                }
+                const tags = [];
+                if (Math.abs(+t.exp || 0) > 1e-4) tags.push(`曝光 ${(+t.exp > 0 ? "+" : "") + (+t.exp).toFixed(1)}`);
+                if (Math.abs(+t.temp || 0) > 1e-4) tags.push(`色温 ${Math.round(t.temp * 100)}%`);
+                if (t.lut && (+t.lutStr || 0) > 1e-4) tags.push(`LUT`);
+                if ((+t.grain || 0) > 1e-4) tags.push(`颗粒 ${Math.round(t.grain * 100)}%`);
+                if ((+t.vig || 0) > 1e-4) tags.push(`暗角 ${Math.round(t.vig * 100)}%`);
+                if ((+t.bloom || 0) > 1e-4) tags.push(`泛光 ${Math.round(t.bloom * 100)}%`);
+                if ((+t.warm || 0) > 1e-4) tags.push(`暖晕 ${Math.round(t.warm * 100)}%`);
+                if ((+t.soft || 0) > 1e-4 || (+t.haze || 0) > 1e-4) tags.push(`柔雾`);
+                if (!tags.length) tags.push("已调色");
+                metaRight.textContent = tags.slice(0, 4).join(" · ");
+            }
+
+            function syncTuneMsg() {
+                const active = isTuneActive(video._bz);
+                showMsg(active
+                    ? "WebGL2 实时预览中 · 双击滑条单项归零 · 点「应用并导出」写入成片"
+                    : "原色无滤镜 · 可选上方电影预设或拖动滑条实时调色", "#8b93a6");
+                syncTuneSummary();
+            }
+
+            let _dirty = false;
+            function markUnsaved(on = true) {
+                _dirty = on;
+                if (on) {
+                    showMsg("● WebGL2 实时预览（与导出公式 1:1 对齐）· 点「应用并导出」烘焙成片", "#8ad4a8");
+                    syncTuneSummary();
+                } else {
+                    syncTuneMsg();
+                }
+            }
+
+            function refreshFilter(coalesce = false) {
+                const cur = video._bz || bzTuneDefaults();
+                // 正在查看已烘焙成片且未有新改动：隐藏 WebGL2 覆层，直接看成片像素
+                if (video._bzViewingBaked && !_dirty && _splitRatio < 0) {
+                    grader.hide();
+                    video.style.filter = "";
+                    const still = stage.querySelector("img.bz-still");
+                    if (still) still.style.filter = "";
+                    video._bzFilterOn = false;
+                    updateSplitHandlePos();
+                    return;
+                }
+                const usedGL = grader.setParams(cur, coalesce);
+                if (usedGL) {
+                    video.style.filter = "";
+                    const still = stage.querySelector("img.bz-still");
+                    if (still) still.style.filter = "";
+                    video._bzFilterOn = grader.active;
+                    updateSplitHandlePos();
+                    return;
+                }
+                // 无 WebGL2 的极端兼容回退
+                const f = bzFilterCss(node.id, {
+                    ...cur,
+                    width: video.clientWidth || video.videoWidth || 400,
+                });
+                video.style.filter = f;
+                video._bzFilterOn = !!f;
+                const still = stage.querySelector("img.bz-still");
+                if (still) still.style.filter = f;
+            }
+
+            function clearFilter() {
+                grader.hide();
+                video.style.filter = "";
+                video._bzFilterOn = false;
+                const still = stage.querySelector("img.bz-still");
+                if (still) still.style.filter = "";
+                updateSplitHandlePos();
+            }
+            video._bzClearFilter = clearFilter;
+            video._bzRefreshFilter = refreshFilter;
+
+            let _persistTimer = 0;
+            function schedulePersistTune() {
+                if (_persistTimer) clearTimeout(_persistTimer);
+                _persistTimer = setTimeout(() => {
+                    _persistTimer = 0;
+                    persistTune();
+                }, 250);
+            }
+            function flushPersistTune() {
+                if (_persistTimer) {
+                    clearTimeout(_persistTimer);
+                    _persistTimer = 0;
+                }
+                persistTune();
+            }
+
+            const _defVals = bzTuneDefaults();
+            function syncTabDots() {
+                const t = video._bz || _defVals;
+                BZ_TUNE_SPEC.forEach(g => {
+                    const mod = g.rows.some(r => {
+                        if (r.type === "lut") return Boolean(t[r.k]);
+                        return Math.abs((+t[r.k] || 0) - (+_defVals[r.k] || 0)) > 1e-4;
+                    });
+                    const tabBtn = tunePop.querySelector(`[data-tab="${g.id}"]`);
+                    if (tabBtn) tabBtn.classList.toggle("has-mod", mod);
+                });
+            }
+
+            function syncRow(k) {
+                const { spec, valEl, rangeEl } = tuneUI[k];
+                const v = video._bz[k];
+                valEl.textContent = formatTuneVal(spec, v);
+                const isMod = spec.type === "lut"
+                    ? Boolean(v)
+                    : Math.abs((+v || 0) - (+_defVals[k] || 0)) > 1e-4;
+                valEl.classList.toggle("is-mod", isMod);
+                if (spec.type === "lut") {
+                    rangeEl.value = v || "";
+                } else {
+                    rangeEl.value = String(v * spec.scale);
+                    const pct = ((v * spec.scale - spec.min) / (spec.max - spec.min)) * 100;
+                    rangeEl.style.setProperty("--p", Math.max(0, Math.min(100, pct)).toFixed(1) + "%");
+                }
+            }
+
+            function clearPresetActive() {
+                tunePop.querySelectorAll(".bz-preset-chip.active").forEach(el => el.classList.remove("active"));
+            }
+
+            function setTune(k, v, fromDrag = false) {
+                ensureMasterForLivePreview();
+                video._bz[k] = v;
+                if (fromDrag) schedulePersistTune();
+                else flushPersistTune();
+                clearPresetActive();
+                syncRow(k);
+                syncTabDots();
+                if (k === "lut") ensureActiveLutLoaded();
+                refreshFilter(fromDrag);
+                markUnsaved(isTuneActive(video._bz));
+            }
+
+            BZ_TUNE_FLAT.forEach(r => {
+                const el = tuneUI[r.k].rangeEl;
+                if (r.type === "lut") {
+                    el.addEventListener("change", (e) => {
+                        e.stopPropagation();
+                        setTune(r.k, e.target.value || "", false);
+                    });
+                } else {
+                    el.addEventListener("input", (e) => {
+                        e.stopPropagation();
+                        setTune(r.k, parseFloat(e.target.value) / r.scale, true);
+                    });
+                    el.addEventListener("change", (e) => {
+                        e.stopPropagation();
+                        flushPersistTune();
+                    });
+                    el.addEventListener("dblclick", (e) => {
+                        e.stopPropagation();
+                        setTune(r.k, r.def / r.scale, false);
+                    });
+                }
+            });
+
+            // 预设一键切换
+            tunePop.querySelectorAll("[data-preset]").forEach(btn => {
+                btn.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    const p = BZ_PRESETS.find(x => x.id === btn.dataset.preset);
+                    if (!p) return;
+                    ensureMasterForLivePreview();
+                    video._bz = { ...bzTuneDefaults(), ...p.values };
+                    flushPersistTune();
+                    BZ_TUNE_FLAT.forEach(r => syncRow(r.k));
+                    syncTabDots();
+                    clearPresetActive();
+                    btn.classList.add("active");
+                    ensureActiveLutLoaded();
+                    refreshFilter(false);
+                    markUnsaved(isTuneActive(video._bz));
+                });
+            });
+
+            // LUT 目录刷新
+            tunePop.querySelector('[data-role="lut-refresh"]')?.addEventListener("click", (e) => {
+                e.stopPropagation();
+                populateLutSelect(true).then(() => showMsg("已刷新 luts/ 目录", "#8ad4a8"));
+            });
+
+            // 按住看原片（Bypass 实时对比，统一收口在调色台顶栏）
+            const bypassBtn = tunePop.querySelector('[data-role="bypass"]');
+            if (bypassBtn) {
+                let _bypassOn = false;
+                const setBypassState = (on) => {
+                    if (_bypassOn === on) return;
+                    _bypassOn = on;
+                    bypassBtn.classList.toggle("active", on);
+                    if (grader.active) {
+                        grader.setBypass(on);
+                    } else {
+                        if (on) clearFilter();
+                        else refreshFilter();
+                    }
+                    if (on) {
+                        showMsg("👁 正在对比原片（松手恢复调色预览）", "#f0c674");
+                    } else {
+                        if (_dirty) markUnsaved(true); else syncTuneMsg();
+                    }
+                };
+                const startBypass = (e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    try { bypassBtn.setPointerCapture(e.pointerId); } catch (_) {}
+                    ensureMasterForLivePreview();
+                    setBypassState(true);
+                };
+                const endBypass = (e) => {
+                    if (e) e.stopPropagation();
+                    setBypassState(false);
+                };
+                bypassBtn.addEventListener("pointerdown", startBypass);
+                bypassBtn.addEventListener("pointerup", endBypass);
+                bypassBtn.addEventListener("pointercancel", () => setBypassState(false));
+                bypassBtn.addEventListener("lostpointercapture", () => setBypassState(false));
+            }
+
+            // 分屏滑杆对比切换
+            const splitBtn = tunePop.querySelector('[data-role="split"]');
+            splitBtn?.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (_splitRatio < 0) {
+                    ensureMasterForLivePreview();
+                    _splitRatio = 0.5;
+                    splitBtn.classList.add("active");
+                    grader.setSplit(_splitRatio);
+                    refreshFilter(false);
+                } else {
+                    _splitRatio = -1;
+                    splitBtn.classList.remove("active");
+                    grader.setSplit(-1);
+                    updateSplitHandlePos();
+                    refreshFilter(false);
+                }
+            });
+
+            // 复制 / 粘贴调色参数（跨节点统一色调）
+            tunePop.querySelector('[data-role="copy"]')?.addEventListener("click", (e) => {
+                e.stopPropagation();
+                _bzTuneClipboard = { ...video._bz };
+                showMsg("✅ 已复制当前调色参数，可到其他视频合并节点点「粘贴」", "#8ad4a8");
+            });
+            tunePop.querySelector('[data-role="paste"]')?.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (!_bzTuneClipboard) {
+                    showMsg("⚠️ 尚未复制过调色参数", "#f0c674");
+                    return;
+                }
+                ensureMasterForLivePreview();
+                video._bz = { ...bzTuneDefaults(), ..._bzTuneClipboard };
+                flushPersistTune();
+                BZ_TUNE_FLAT.forEach(r => syncRow(r.k));
+                syncTabDots();
+                clearPresetActive();
+                ensureActiveLutLoaded();
+                refreshFilter(false);
+                markUnsaved(isTuneActive(video._bz));
+                showMsg("✅ 已粘贴调色参数", "#8ad4a8");
+            });
+
+            // 媒体播放/跳转/尺寸变动时实时同步 WebGL2 画布
+            ["play", "pause", "seeked", "loadeddata"].forEach(ev => {
+                video.addEventListener(ev, () => {
+                    grader.onMediaUpdate();
+                    updateSplitHandlePos();
+                });
+            });
+            const stageRO = new ResizeObserver(() => {
+                if (grader.active) {
+                    grader.renderOnce();
+                    updateSplitHandlePos();
+                }
+            });
+            stageRO.observe(stage);
+
+            widget = node.addDOMWidget("painter_preview", "preview", container, { hideOnZoom: false });
+            attachPreviewLayout(node, widget);
+
+                // ── 固定 1:1 清晰像素贴靠节点旁 + 支持拖动顶栏自由停靠 + 脏值比对零空转重排 ──
                 let followRaf = 0;
+                let _userDragged = false;
+                let _lastTrackKey = "";
+                function clampPopToViewport(x, y) {
+                    const pw = tunePop.offsetWidth || 380;
+                    const ph = tunePop.offsetHeight || 440;
+                    const cx = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - pw - 8));
+                    const cy = Math.min(Math.max(8, y), Math.max(8, window.innerHeight - ph - 8));
+                    tunePop.style.left = Math.round(cx) + "px";
+                    tunePop.style.top = Math.round(cy) + "px";
+                }
                 function placeTunePop() {
-                    // 直接用节点的屏幕坐标：ComfyUI 节点 DOM 本身就在画布图层里，
-                    // getBoundingClientRect 拿到的就是它最终显示的位置，不用自己拿 ds 换算
-                    // （自算 scale/offset 会因为画布缩放系数、工具栏高度、滚动等对不齐，错位就是这么来的）
                     const el = widget.element;
                     if (!el || !el.isConnected) return;
                     const nr = el.getBoundingClientRect();
-                    // 面板跟着画布一起缩放：画布放大节点变大，面板也同步放大，视觉比例一致
-                    const sc = app.canvas?.ds?.scale || 1;
-                    tunePop.style.transformOrigin = "top left";
-                    tunePop.style.transform = `scale(${sc})`;
-                    const pw = (tunePop.offsetWidth || 238) * sc;
-                    const ph = (tunePop.offsetHeight || 320) * sc;
-                    const gap = 8 * sc;
-                    let x = nr.right + gap;                                   // 默认贴节点右侧
-                    if (x + pw > window.innerWidth - 4) x = nr.left - pw - gap; // 右边放不下改贴左侧
-                    x = Math.min(Math.max(4, x), Math.max(4, window.innerWidth - pw - 4));
-                    let y = Math.min(nr.top, Math.max(4, window.innerHeight - ph - 4));
-                    tunePop.style.left = Math.round(x) + "px";
-                    tunePop.style.top = Math.round(Math.max(4, y)) + "px";
+                    const pw = tunePop.offsetWidth || 380;
+                    const gap = 12;
+                    let x = nr.right + gap;
+                    if (x + pw > window.innerWidth - 8) x = nr.left - pw - gap;
+                    clampPopToViewport(x, nr.top);
+                }
+                function stopFollow() {
+                    if (followRaf) {
+                        cancelAnimationFrame(followRaf);
+                        followRaf = 0;
+                    }
                 }
                 function startFollow() {
                     if (followRaf) return;
                     const tick = () => {
-                        // 节点被删了就收摊：停循环、摘监听、移除面板，避免残留
                         if (!app.graph.getNodeById(node.id)) {
                             followRaf = 0;
                             tunePop._bzCleanup?.();
@@ -1890,44 +2961,102 @@ app.registerExtension({
                             followRaf = 0;
                             return;
                         }
-                        placeTunePop();
+                        if (!_userDragged) {
+                            const ds = app.canvas?.ds;
+                            const key = `${ds?.scale?.toFixed(3) || 1}|${Math.round(ds?.offset?.[0] || 0)}|${Math.round(ds?.offset?.[1] || 0)}|${Math.round(node.pos?.[0] || 0)}|${Math.round(node.pos?.[1] || 0)}|${Math.round(node.size?.[0] || 0)}`;
+                            if (key !== _lastTrackKey) {
+                                _lastTrackKey = key;
+                                placeTunePop();
+                            }
+                        }
                         followRaf = requestAnimationFrame(tick);
                     };
                     followRaf = requestAnimationFrame(tick);
                 }
+
+                // 拖动顶栏自由停靠；双击顶栏恢复自动贴靠节点旁
+                const tuneHead = tunePop.querySelector(".bz-tune-head");
+                let _dragState = null;
+                const onDragMove = (e) => {
+                    if (!_dragState) return;
+                    _userDragged = true;
+                    clampPopToViewport(_dragState.ox + (e.clientX - _dragState.sx), _dragState.oy + (e.clientY - _dragState.sy));
+                };
+                const onDragEnd = () => {
+                    if (!_dragState) return;
+                    _dragState = null;
+                    tuneHead?.classList.remove("is-dragging");
+                    window.removeEventListener("pointermove", onDragMove);
+                    window.removeEventListener("pointerup", onDragEnd);
+                };
+                tuneHead?.addEventListener("pointerdown", (e) => {
+                    if (e.target.closest("button")) return;
+                    e.stopPropagation();
+                    const r = tunePop.getBoundingClientRect();
+                    _dragState = { sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top };
+                    tuneHead.classList.add("is-dragging");
+                    window.addEventListener("pointermove", onDragMove);
+                    window.addEventListener("pointerup", onDragEnd);
+                });
+                tuneHead?.addEventListener("dblclick", (e) => {
+                    if (e.target.closest("button")) return;
+                    e.stopPropagation();
+                    _userDragged = false;
+                    _lastTrackKey = "";
+                    placeTunePop();
+                });
+
                 const onDocDown = (e) => {
                     if (tunePop.style.display !== "block") return;
-                    if (tunePop.contains(e.target) || tuneBtn.contains(e.target)) return;
+                    // 点本节点播放器（播放/暂停/拖进度条/分屏滑杆）不关调色盘，支持边播边调
+                    if (tunePop.contains(e.target) || tuneBtn.contains(e.target) || splitHandle.contains(e.target) || container.contains(e.target)) return;
                     tunePop.style.display = "none";
+                    stopFollow();
                 };
                 document.addEventListener("mousedown", onDocDown, true);
                 tunePop._bzCleanup = () => {
+                    stopFollow();
+                    onDragEnd();
+                    if (_persistTimer) { clearTimeout(_persistTimer); _persistTimer = 0; }
                     document.removeEventListener("mousedown", onDocDown, true);
+                    stageRO.disconnect();
                     tunePop.remove();
                 };
+                video._bzTuneCleanup = tunePop._bzCleanup;
 
                 tuneBtn.onclick = (e) => {
                     e.stopPropagation();
                     if (tunePop.style.display === "block") {
                         tunePop.style.display = "none";
+                        stopFollow();
                         return;
                     }
+                    populateLutSelect(false);
+                    syncTabDots();
                     if (_dirty) markUnsaved(true); else syncTuneMsg();
                     tunePop.style.display = "block";
-                    placeTunePop();
+                    if (!_userDragged) {
+                        _lastTrackKey = "";
+                        placeTunePop();
+                    }
                     startFollow();
                 };
                 tunePop.querySelector('[data-role="close"]').onclick = (e) => {
                     e.stopPropagation();
                     tunePop.style.display = "none";
+                    stopFollow();
                 };
 
                 tunePop.querySelector('[data-role="reset"]').addEventListener("click", (e) => {
                     e.stopPropagation();
-                    // 重置 = 全参数回出厂默认（滑条归零，预览滤镜清空）
+                    ensureMasterForLivePreview();
                     video._bz = bzTuneDefaults();
+                    flushPersistTune();
+                    clearPresetActive();
                     BZ_TUNE_FLAT.forEach(r => syncRow(r.k));
-                    refreshFilter();
+                    syncTabDots();
+                    grader.setLut("", null);
+                    refreshFilter(false);
                     markUnsaved(false);
                     showMsg("已恢复出厂默认", "#8a8a92");
                 });
@@ -1940,7 +3069,6 @@ app.registerExtension({
                     const btn = tunePop.querySelector('[data-role="apply"]');
                     if (btn.disabled) return;
 
-                    // 数据源用母版路径（成片在磁盘上的位置）；兜底从预览地址里抠 path 参数
                     const master = video._bzMaster || (() => {
                         const m = (video.src || "").match(/[?&]path=([^&]+)/);
                         return m ? decodeURIComponent(m[1]) : "";
@@ -1950,16 +3078,14 @@ app.registerExtension({
                         return;
                     }
 
-                    // 面板参数名 → 后端调色键名，后端按 TUNE_DEFAULTS 的键取值
                     const tune = {};
                     BZ_TUNE_FLAT.forEach(r => { tune[r.w] = video._bz[r.k]; });
 
                     const 原按钮文字 = btn.textContent;
                     btn.disabled = true;
                     btn.textContent = "导出中…";
-                    showMsg("正在把调色写入视频，请稍候…", "#f0c674");
+                    showMsg("正在把电影调色写入视频，请稍候…", "#f0c674");
 
-                    // 进度订阅：后端广播 → _bakeWatch → 按钮文字
                     _bakeWatch = { src: master, done: 0, total: 0 };
                     const 进度计时器 = setInterval(() => {
                         if (!_bakeWatch) return;
@@ -1973,8 +3099,6 @@ app.registerExtension({
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({ src: master, tune: tune }),
                         });
-                        // 先把响应文本读出来，能定位问题：404 时 ComfyUI 返回的是 HTML，
-                        // resp.json() 会抛难懂的 JSON 解析错误
                         const text = await resp.text();
                         let r;
                         try {
@@ -1987,16 +3111,21 @@ app.registerExtension({
                             showMsg("❌ " + (r.msg || "导出失败"), "#f0a0a0");
                             return;
                         }
-                        // 新成片已把调色烧进像素：基线归位到当前滑条值，改动量清零，预览与成片一致
+                        // 新成片已把调色烧进像素：标记当前预览为烘焙片，关闭分屏与覆层，避免双重叠加
                         video._bzBase = { ...video._bz };
-                        if (typeof video._bzClearFilter === "function") video._bzClearFilter();
+                        video._bzViewingBaked = true;
+                        _dirty = false;
+                        if (_splitRatio >= 0) {
+                            _splitRatio = -1;
+                            splitBtn?.classList.remove("active");
+                            grader.setSplit(-1);
+                        }
+                        clearFilter();
                         if (r.fps) node._painter_fps = r.fps;
                         if (r.frame_count) node._painter_frames = r.frame_count;
-                        // 走统一入口：清掉可能存在的「已释放」状态，否则点播放会用旧片源盖回新成片
                         bzSetVideoSrc(video, api.apiURL(`/banzhang_api/video_file?path=${encodeURIComponent(r.path)}&t=${Date.now()}`));
-                        bzShowFrame(video, true);   // 海报让位给画面
+                        bzShowFrame(video, true);
                         video.play().catch(() => {});
-                        _dirty = false;
                         showMsg("✅ 已导出到源文件旁：" + r.filename, "#8ad4a8");
                         node.setDirtyCanvas(true, true);
                     } catch (err) {
@@ -2011,67 +3140,79 @@ app.registerExtension({
 
                 // 恢复上次调过的值（节点属性随工作流保存）
                 BZ_TUNE_FLAT.forEach(r => syncRow(r.k));
+                if (video._bz.lut) ensureActiveLutLoaded();
                 refreshFilter();
 
                 video.onloadedmetadata = () => {
-                    // 节点尺寸不随视频变：视频已用 object-fit:contain 自适应预览区，
-                    // 此处只负责在「叠加改动量」状态下按真实宽度重算滤镜（模糊半径与预览宽度成比例）；
-                    // 干净状态（改动量为零）不自动叠滤镜，避免双重调色
-                    if (video._bzFilterOn) refreshFilter();
-                    // 不再在这里重排：画面高度只跟容器宽度走（固定画幅），宽度由
-                    // observeWidth 的 ResizeObserver 盯着，素材加载完无需再动高度。
-                };
-
-                // 折叠按钮：仅画面模式开关（悬浮在视频右上角，状态持久化）
-                const foldBtn = document.createElement("button");
-                foldBtn.className = "bz-fold-btn";
-                foldBtn.textContent = node._bz_video_only ? "⌄" : "⌃";
-                foldBtn.title = node._bz_video_only ? "展开参数与详情" : "折叠参数，仅显示画面";
-                foldBtn.style = "position:absolute; top:8px; right:10px; z-index:20; background:rgba(0,0,0,0.45); border:1px solid rgba(255,255,255,0.18); border-radius:4px; color:#ccc; cursor:pointer; font-size:13px; line-height:1; padding:4px 8px;";
-                foldBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    applyVideoOnlyMode(node, !node._bz_video_only);
-                };
-
-                const fullscreenBtn = document.createElement("button");
-                fullscreenBtn.type = "button";
-                fullscreenBtn.className = "bz-preview-fullscreen";
-                fullscreenBtn.hidden = !document.fullscreenEnabled;
-                const syncFullscreenButton = () => {
-                    const fullscreen = document.fullscreenElement === container;
-                    const label = fullscreen ? "退出全屏" : "全屏观看";
-                    fullscreenBtn.textContent = fullscreen ? "×" : "⛶";
-                    fullscreenBtn.title = label;
-                    fullscreenBtn.setAttribute("aria-label", label);
-                };
-                syncFullscreenButton();
-                container.addEventListener("fullscreenchange", syncFullscreenButton);
-                fullscreenBtn.onclick = async (e) => {
-                    e.stopPropagation();
-                    try {
-                        if (document.fullscreenElement === container) await document.exitFullscreen();
-                        else await container.requestFullscreen();
-                    } catch {
-                        app.extensionManager?.toast?.add?.({
-                            severity: "warn", summary: "全屏切换失败",
-                            detail: "浏览器未能切换预览窗口的全屏状态。", life: 4000,
-                        });
+                    if (video._bzFilterOn || grader.active) {
+                        refreshFilter();
+                        grader.onMediaUpdate();
                     }
                 };
 
-                bar.append(playBtn, seek, timeText, muteBtn, cmpBtn, tuneBtn, fullscreenBtn);
-                container.append(video, bar, foldBtn);
+            // 仅画面模式下悬浮在视口右上角的恢复按钮
+            const foldBtn = document.createElement("button");
+            foldBtn.type = "button";
+            foldBtn.className = "bz-fold-btn";
+            foldBtn.textContent = node._bz_video_only ? "⌄" : "⌃";
+            foldBtn.title = node._bz_video_only ? "退出仅画面模式" : "仅显示画面";
+            foldBtn.onclick = (e) => {
+                e.stopPropagation();
+                applyVideoOnlyMode(node, !node._bz_video_only);
+            };
 
-                // 预览区刚诞生：节点还没为它留位置，重排一次让它长到能装下画面。
-                // 刷新恢复路径上 fitHeight 会被 _bzConfiguring 挡掉 → 存档尺寸原样保留。
-                fitHeight(node);
-            }
+            const fullscreenBtn = document.createElement("button");
+            fullscreenBtn.type = "button";
+            fullscreenBtn.className = "bz-ctrl-btn bz-preview-fullscreen";
+            fullscreenBtn.hidden = !document.fullscreenEnabled;
+            const syncFullscreenButton = () => {
+                const fullscreen = document.fullscreenElement === container;
+                const label = fullscreen ? "退出全屏" : "全屏观看";
+                fullscreenBtn.textContent = fullscreen ? "×" : "⛶";
+                fullscreenBtn.title = label;
+                fullscreenBtn.setAttribute("aria-label", label);
+            };
+            syncFullscreenButton();
+            container.addEventListener("fullscreenchange", syncFullscreenButton);
+            fullscreenBtn.onclick = async (e) => {
+                e.stopPropagation();
+                try {
+                    if (document.fullscreenElement === container) await document.exitFullscreen();
+                    else await container.requestFullscreen();
+                } catch {
+                    app.extensionManager?.toast?.add?.({
+                        severity: "warn", summary: "全屏切换失败",
+                        detail: "浏览器未能切换预览窗口的全屏状态。", life: 4000,
+                    });
+                }
+            };
 
+            ctrlMain.append(playBtn, prevBtn, nextBtn, seek, timeText, muteBtn, tuneBtn, fullscreenBtn);
+            bar.append(ctrlMain, ctrlMeta);
+            stage.append(emptyBox, video, splitHandle, foldBtn);
+            container.append(topBar, drawer, stage, bar);
+            syncTuneSummary();
+            fitHeight(node);
+            return widget;
+        }
+
+        function updateVideoPreview(node, data, deferred = false) {
+            if (!data?.filename) return;  // 无有效视频数据不更新预览
+            const widget = ensureCinemaPreview(node);
+
+            const stage = widget.element.querySelector(".bz-cinema-stage");
+            const emptyBox = stage?.querySelector(".bz-cinema-empty");
             const v = widget.element.querySelector("video");
             const bar = widget.element.querySelector(".bz-controls-bar");
+            const ctrlMain = bar?.querySelector(".bz-ctrl-main");
+            if (emptyBox) emptyBox.hidden = true;
+            const statusPill = widget.element.querySelector(".bz-vc-status");
+            if (statusPill && statusPill.dataset.ready !== "true") {
+                statusPill.dataset.ready = "true";
+                statusPill.textContent = "已出片";
+            }
+
             // 帧率与帧数取后端真值，同步预览按帧号寻址全靠它。
-            // 双写 properties：实例属性不随工作流走，刷新后只剩默认值，
-            // 30fps 的片源会被当 24fps 算，整条帧号轴错位。
             if (data.fps) {
                 node._painter_fps = data.fps;
                 if (node.properties) node.properties["bz_painter_fps"] = data.fps;
@@ -2080,22 +3221,17 @@ app.registerExtension({
                 node._painter_frames = data.frame_count;
                 if (node.properties) node.properties["bz_painter_frames"] = data.frame_count;
             }
-            // 自定义路径保存时 output 无文件，走后端接口直接读取；否则走 /view
             const src = data.abs_path
                 ? api.apiURL(`/banzhang_api/video_file?path=${encodeURIComponent(data.abs_path)}&t=${Date.now()}`)
                 : api.apiURL(`/view?filename=${data.filename}&subfolder=${data.subfolder}&type=${data.type}&t=${Date.now()}`);
 
-            // 图片模式：本次产出是 PNG/JPG，<video> 放不出来，改为渲染 <img>
             const isImage = /\.(png|jpe?g|webp)$/i.test(data.filename || "");
-            let img = widget.element.querySelector("img.bz-still");
-            // 新画面到达：成片不再由节点烧入调色，基线即出厂默认。
-            // 此后滑条只要等于基线，改动量就是零、滤镜为空，预览与成片逐像素一致；
-            // 拖动滑条时只叠加「改动量」，从根上杜绝「成片+完整滤镜」的双重调色
+            let img = stage?.querySelector("img.bz-still");
             {
-                if (v) v._bzBase = bzTuneDefaults();
-                // 母版路径 = 这份成片在磁盘上的真实位置。后续每次「应用并导出」都基于它重算，
-                // 因此反复调色不会叠加上一次的结果（非破坏性，调多少次都回得去）。
-                // 注意：导出后不更新它——母版始终是节点产出的那一份。
+                if (v) {
+                    v._bzBase = bzTuneDefaults();
+                    v._bzViewingBaked = false;
+                }
                 if (v && data.src_path) v._bzMaster = data.src_path;
             }
             if (isImage) {
@@ -2103,60 +3239,51 @@ app.registerExtension({
                 if (!img) {
                     img = document.createElement("img");
                     img.className = "bz-still";
-                    img.style = "width:100%; flex:1 1 auto; min-height:0; display:block; object-fit:contain; background:#000;";
-                    // 不在 onload 里重排：画幅固定，图片比例不参与高度计算
-                    widget.element.insertBefore(img, widget.element.firstChild);
+                    img.addEventListener("load", () => { if (v?._bzGrader?.active) v._bzGrader.onMediaUpdate(); });
+                    stage.insertBefore(img, stage.firstChild);
                 }
                 img.style.display = "block";
-                // 海报/静图模式标记：bzShowFrame 见到它就绝不切换显示，
-                // 避免把「图片模式的正式内容」当临时海报藏掉
                 img._bzIsStillMode = true;
-                // 恢复时延迟加载图片（错峰，避免占连接），渲染完成立即
                 const loadStill = () => { img.src = src; };
                 if (deferred) queueRestore(loadStill); else loadStill();
-                // 图片模式：产出的图已烧入调色，预览不能叠滤镜（与视频分支同理）
                 img.style.filter = "";
                 if (v) v._bzFilterOn = false;
                 if (v) v.style.display = "none";
-                if (bar) bar.style.display = "none";
+                if (ctrlMain) ctrlMain.style.display = "none";
+                if (bar) bar.style.display = "flex";
             } else {
                 if (img) img.style.display = "none";
-                // 恢复必须写回明确值（video=block / bar=flex），清空会把原内联样式一并抹掉，
-                // 控制条会退化成 block 导致按钮竖着堆叠
                 if (v) v.style.display = "block";
+                if (ctrlMain) ctrlMain.style.display = "flex";
                 if (bar) bar.style.display = "flex";
-                // 清滤镜（不依赖 src，先做）：新成片已把调色烧进像素，预览绝不能再叠
-                // 一遍滤镜，否则预览=成片+滤镜（双重调色）、播放器里看成片永远比节点
-                // 预览淡一半。只有在调色台里改动参数时才叠加滤镜做「改动量预览」。
                 if (typeof v._bzClearFilter === "function") v._bzClearFilter();
                 else { v.style.filter = ""; v._bzFilterOn = false; }
-                // 恢复时延迟加载视频（错峰，避免占连接），渲染完成立即
                 const loadVideo = () => {
                     bzSetVideoSrc(v, src);
-                    // 不自动播放：video 是 muted 的，浏览器对静音视频直接放行自动播放，
-                    // 画布上每个视频合并节点就是一路 loop 无限解码（实测 3 个节点空闲
-                    // CPU 148%）。预览只需首帧，点画面才播（onclick 已接）。
                     const 截首帧并释放 = () => {
-                        // 图片模式的 img 是正式内容，绝不能被当成静态帧顶掉
-                        let img = widget.element.querySelector("img.bz-still");
+                        let img = stage?.querySelector("img.bz-still");
                         if (img && img._bzIsStillMode) return;
                         if (!img) {
                             img = document.createElement("img");
                             img.className = "bz-still";
-                            img.style = "width:100%; flex:1 1 auto; min-height:0; display:block; object-fit:contain; background:#000; cursor:pointer;";
                             img.onclick = v._bzToggle || null;
-                            widget.element.insertBefore(img, widget.element.firstChild);
+                            img.addEventListener("load", () => { if (v?._bzGrader?.active) v._bzGrader.onMediaUpdate(); });
+                            stage.insertBefore(img, stage.firstChild);
                         }
-                        bzReleaseVideoBuffer(v);   // 内部截当前帧（首帧）后立刻交还解码缓冲
+                        bzReleaseVideoBuffer(v);
+                    };
+                    const 待解码后截首帧 = () => {
+                        if (v.readyState >= 2) 截首帧并释放();
+                        else v.addEventListener("loadeddata", 截首帧并释放, { once: true });
                     };
                     const 显首帧 = () => {
                         try {
                             v.pause();
-                            if (v.currentTime === 0) v.currentTime = 0.001; // seek 一下才渲染首帧
-                        } catch (_) { /* 尚不可 seek，等下一次事件 */ }
-                        // 截图必须等 seek 落地，否则画到的是上一帧
-                        if (v.seeking) v.addEventListener("seeked", 截首帧并释放, { once: true });
-                        else 截首帧并释放();
+                            // preload="metadata" + HTTP Range 206 下必须微移 currentTime 才会触发浏览器下载并解码第 0 帧
+                            if (v.currentTime === 0) v.currentTime = 0.001;
+                        } catch (_) {}
+                        if (v.seeking) v.addEventListener("seeked", 待解码后截首帧, { once: true });
+                        else 待解码后截首帧();
                     };
                     if (v.readyState >= 1) 显首帧();
                     else v.addEventListener("loadedmetadata", 显首帧, { once: true });

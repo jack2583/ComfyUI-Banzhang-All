@@ -42,12 +42,15 @@ export function installStageFlowUI(ui) {
   const autoNote = el("div", "topo-auto-note",
     "阶段自动接线；多个视频阶段共用三采档，优先收取选中阶段，否则收取最后启用的阶段。");
 
-  /* 主运行按钮：范围完全由拓扑开关表达，替代已注销的遥控节点 */
+  /* 主运行按钮：范围完全由拓扑开关表达，替代已注销的遥控节点。
+     方案 A 融合布局：topoWrap 与 actions 同处 .bzf-stage-body，宽屏同排靠右、窄屏自动折行。 */
+  const stageBody = el("div", "bzf-stage-body");
   const actions = el("div", "bzf-actions");
   const btnRun = el("button", "bzf-run", "▶ 全程运行");
   btnRun.type = "button";
   actions.append(btnRun);
-  wrap.append(head, note, topoWrap, autoNote, actions);
+  stageBody.append(topoWrap, actions);
+  wrap.append(head, note, stageBody, autoNote);
 
   let running = false, submitting = false, switching = false, pollTimer = 0, destroyed = false, currentPromptId = "";
   const prompts = new Set();
@@ -70,6 +73,7 @@ export function installStageFlowUI(ui) {
     pill.textContent = "已识别 " + detected.stages.length + " 个阶段"
       + (problems.length ? " · " + problems.length + " 条提示" : "");
     pill.title = problems.join("\n");
+    wrap.title = pill.textContent + (problems.length ? "\n" + problems.join("\n") : "");
     note.style.display = problems.length ? "" : "none";
     note.textContent = problems[0] || "";
     note.title = problems.join("\n");
@@ -364,11 +368,14 @@ export function installStageFlowUI(ui) {
     if (currentPromptId === id) currentPromptId = "";
     if (!prompts.has(id)) {
       if (id) { finished.add(id); if (finished.size > 100) finished.delete(finished.values().next().value); }
-      running = prompts.has(currentPromptId); repaintControls(); return;
+      running = prompts.has(currentPromptId);
+      if (!running && !ui.run && !pushPreviews.has(id)) { try { ui.clearLive?.(); } catch (_) {} }
+      repaintControls(); return;
     }
     prompts.delete(id);
     running = prompts.has(currentPromptId);
     ui.node.bzRunningNodeId = null;
+    if (!running) { try { ui.clearLive?.(); } catch (_) {} }
     repaintControls();
     void refreshFiles();
   };
@@ -385,17 +392,25 @@ export function installStageFlowUI(ui) {
       return;
     }
     /* 自动收片在后台线程完成（晚于 execution_success），收到落盘事件后再刷新
-       阶段状态灯，消除状态灯停在「待运行」的竞态。 */
+       阶段状态灯，消除状态灯停在「待运行」的竞态。
+       逐阶实时收片（live: true）发生在一采/二采/三采刚写盘时：立即撤掉采样遮罩并
+       同步拓扑选中态，让监视器与时间轴第一时间展示刚出片的阶段成片。 */
+    if (d.type === "film" && d.live) {
+      try { ui.clearLive?.(); } catch (_) {}
+      void refreshFiles({ syncSelection: true });
+      return;
+    }
     if (d.type === "run_collected" || d.type === "film" || d.type === "stage" || d.type === "clip_updated") {
       void refreshFiles();
     }
-    if (d.type === "run_collected") requestAutoPush();
+    if (d.type === "run_collected") requestAutoPush(d);
   };
   api.addEventListener("executing", onExecuting);
   api.addEventListener("execution_start", onRunStart);
   api.addEventListener("execution_success", onRunEnd);
   api.addEventListener("execution_error", onRunEnd);
   api.addEventListener("execution_interrupted", onRunEnd);
+  api.addEventListener("Banzhang-DevUtils.ExecutionTime.execution_end", onExecutionEnd);
   api.addEventListener("bz.chain.event", onChainEvent);
 
   /* ---- 连线即开关：运行后自动推送整片（20261212 用户拍板）----
@@ -404,6 +419,40 @@ export function installStageFlowUI(ui) {
      没接线只认手动按钮，面板不加新开关。批跑等全部段收完再推一次；下游静音 /
      还接着渲染链时由 pushFilm 的 auto 模式安静跳过，不弹提示条。 */
   let autoPushTimer = 0;
+  let autoPushCarryMs = 0;
+  let pendingCarryPid = "";
+  const recentElapsedMs = new Map();
+  const countedCarryPids = new Set();
+  let lastRenderElapsed = { pid: "", ms: 0, at: 0 };
+
+  function onExecutionEnd({ detail }) {
+    const pid = String(detail?.prompt_id || "");
+    const ms = Number(detail?.execution_time || 0);
+    if (!pid || !(ms > 0) || pushPreviews.has(pid)) return;
+    recentElapsedMs.set(pid, ms);
+    if (recentElapsedMs.size > 24) recentElapsedMs.delete(recentElapsedMs.keys().next().value);
+    lastRenderElapsed = { pid, ms, at: Date.now() };
+    if (pendingCarryPid && pendingCarryPid === pid && !countedCarryPids.has(pid)) {
+      countedCarryPids.add(pid);
+      autoPushCarryMs += ms;
+      pendingCarryPid = "";
+    }
+  }
+  function absorbCarryElapsed(detail) {
+    const pid = String(detail?.prompt_id || lastRenderElapsed.pid || "");
+    if (!pid || countedCarryPids.has(pid)) return;
+    let ms = recentElapsedMs.get(pid) || 0;
+    if (!(ms > 0) && lastRenderElapsed.pid === pid && (Date.now() - lastRenderElapsed.at) < 30000) {
+      ms = lastRenderElapsed.ms;
+    }
+    if (ms > 0) {
+      countedCarryPids.add(pid);
+      autoPushCarryMs += ms;
+      if (pendingCarryPid === pid) pendingCarryPid = "";
+    } else if (detail?.prompt_id) {
+      pendingCarryPid = pid;
+    }
+  }
   function wholePortWired() {
     const slot = (ui.node.outputs || []).find((o) => {
       const nm = (o.name || "").toLowerCase().replace(/[\s_]+/g, "");
@@ -419,10 +468,15 @@ export function installStageFlowUI(ui) {
       autoPushTimer = setTimeout(tryAutoPush, 2000);   // 批跑未结束：等最后一段收完
       return;
     }
-    void ui.pushFilm?.(null, { auto: true });
+    const carryMs = autoPushCarryMs;
+    autoPushCarryMs = 0;
+    pendingCarryPid = "";
+    countedCarryPids.clear();
+    void ui.pushFilm?.(null, { auto: true, carryMs });
   }
-  function requestAutoPush() {
+  function requestAutoPush(detail) {
     if (!wholePortWired()) return;
+    absorbCarryElapsed(detail);
     clearTimeout(autoPushTimer);
     autoPushTimer = setTimeout(tryAutoPush, 1200);
   }
@@ -430,16 +484,37 @@ export function installStageFlowUI(ui) {
   const inst = { schedule };
   instances.add(inst);
   hookGraph();
-  /* 组的创建、改名、移动与缩放不一定触发节点/连线回调。只在几何或标题变化时重绘。 */
-  const groupSnapshot = () => JSON.stringify([
-    (app.graph?._groups || app.graph?.groups || []).map((g) =>
-      [g.id, g.title || g._title, Array.from(g._bounding || g.bounding || []),
-        Array.from(g.pos || []), Array.from(g.size || [])]),
-    (app.graph?._nodes || app.graph?.nodes || []).map((n) =>
-      [n.id, Array.from(n.pos || []), Array.from(n.size || [])]),
-  ]);
+  /* 组的创建、改名、移动与缩放不一定触发节点/连线回调。只在几何或标题变化时重绘。
+     性能优化（2026-12-21）：页面后台/节点折叠/画布拖拽缩放期跳过，并用零临时数组签名
+     替代每秒全图 Array.from + JSON.stringify，大幅降低空闲 GC 抖动。 */
+  const groupSnapshot = () => {
+    const gs = app.graph?._groups || app.graph?.groups || [];
+    const ns = app.graph?._nodes || app.graph?.nodes || [];
+    let s = "G" + gs.length + ":";
+    for (let i = 0; i < gs.length; i++) {
+      const g = gs[i];
+      if (!g) continue;
+      const b = g._bounding || g.bounding;
+      const p = g.pos, sz = g.size;
+      s += (g.id ?? i) + "|" + (g.title || g._title || "") + "|"
+        + (b ? (b[0] | 0) + "," + (b[1] | 0) + "," + (b[2] | 0) + "," + (b[3] | 0) : "")
+        + "|" + (p ? (p[0] | 0) + "," + (p[1] | 0) : "")
+        + "|" + (sz ? (sz[0] | 0) + "," + (sz[1] | 0) : "") + ";";
+    }
+    s += "N" + ns.length + ":";
+    for (let i = 0; i < ns.length; i++) {
+      const n = ns[i];
+      if (!n) continue;
+      const p = n.pos, sz = n.size;
+      s += (n.id ?? i) + "|" + (p ? (p[0] | 0) + "," + (p[1] | 0) : "")
+        + "|" + (sz ? (sz[0] | 0) + "," + (sz[1] | 0) : "") + ";";
+    }
+    return s;
+  };
   let lastGroups = groupSnapshot();
   const groupTimer = setInterval(() => {
+    if (destroyed || document.hidden || ui.node.flags?.collapsed
+        || document.documentElement.classList.contains("bz-nav")) return;
     const now = groupSnapshot();
     if (now !== lastGroups) { lastGroups = now; schedule(); }
   }, 1000);
@@ -466,6 +541,7 @@ export function installStageFlowUI(ui) {
     api.removeEventListener("execution_success", onRunEnd);
     api.removeEventListener("execution_error", onRunEnd);
     api.removeEventListener("execution_interrupted", onRunEnd);
+    api.removeEventListener("Banzhang-DevUtils.ExecutionTime.execution_end", onExecutionEnd);
     api.removeEventListener("bz.chain.event", onChainEvent);
   };
 

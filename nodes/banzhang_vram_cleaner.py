@@ -9,7 +9,10 @@ import sys
 import time
 
 from ..core.banzhang_sysinfo import get_gpu_info
-from ..core.banzhang_fast_terminate import _check_interrupt, _safe_force_clear_vram, get_vram_breakdown, aimdo_enabled
+from ..core.banzhang_fast_terminate import (
+    _check_interrupt, _safe_force_clear_vram, get_vram_breakdown, aimdo_enabled,
+    attach_fast_interrupt, _patch_h3_block_interrupt,
+)
 
 # --------------------------------------------------------------------------------
 #  👨‍🏫 显存与系统节点
@@ -139,10 +142,11 @@ def _release_aimdo_vbar(aggressive: bool = True) -> tuple[int, int]:
 
     freed = 0
     n = 0
+    seen = set()
     try:
         loaded = list(comfy.model_management.current_loaded_models)
     except Exception:
-        return 0, 0
+        loaded = []
 
     for lm in loaded:
         patcher = getattr(lm, "model", None)
@@ -151,14 +155,46 @@ def _release_aimdo_vbar(aggressive: bool = True) -> tuple[int, int]:
         # 这里只回收驻留页，模型由后续的 unload_all_models 统一卸载。
         try:
             vbar = patcher._vbar_get()
-            if vbar is None:
+            if vbar is None or id(vbar) in seen:
                 continue
+            seen.add(id(vbar))
             released = vbar.free_memory(1 << 62)
             if released > 0:
                 freed += released
                 n += 1
         except Exception as e:
             print(f"[净化] ⚠️ VBAR 驻留页回收失败：{e}")
+
+    # 兜底扫描：已从 current_loaded_models 摘出、但仍被节点输出缓存持有的存活 ModelVBAR
+    # 不会出现在上面的列表里，必须从存活对象中补扫回收，否则会长期留底数 GB 专用显存。
+    if aggressive:
+        try:
+            import comfy_aimdo.model_vbar as mvbar
+            vbar_cls = getattr(mvbar, "ModelVBAR", None)
+            if isinstance(vbar_cls, type):
+                ghost_n = 0
+                ghost_freed = 0
+                for obj in gc.get_objects():
+                    if not isinstance(obj, vbar_cls) or id(obj) in seen:
+                        continue
+                    seen.add(id(obj))
+                    if not getattr(obj, "_ptr", None):
+                        continue
+                    try:
+                        if obj.loaded_size() <= 0:
+                            continue
+                        released = obj.free_memory(1 << 62)
+                        if released > 0:
+                            ghost_freed += released
+                            ghost_n += 1
+                    except Exception:
+                        pass
+                if ghost_n > 0:
+                    freed += ghost_freed
+                    n += ghost_n
+                    print(f"[净化] 👻 回收离群 VBAR 驻留页：{ghost_n} 个 / 约 {ghost_freed/1024**3:.2f} GB")
+        except Exception:
+            pass
 
     # 收尾：让 aimdo 立刻回收已释放的页，并复位水位线（否则它会按旧水位继续占）
     if aggressive and n:
@@ -173,6 +209,52 @@ def _release_aimdo_vbar(aggressive: bool = True) -> tuple[int, int]:
             aimdo_control.analyze()
         except Exception:
             pass
+    return n, freed
+
+
+def _release_aimdo_pinned_ram() -> tuple[int, int]:
+    """释放动态模型在主机侧钉住的 AIMDO 锁页内存（HostBuffer）。
+
+    Windows 下 SetProcessWorkingSetSize 裁不动 cudaHostRegister 锁页内存；
+    只有调 partially_unload_ram(1e32) 才会真正把 10 GB 级锁页与共享 GPU 内存还给系统。
+    权重仍在原 safetensors 中，下次运行可自动按需读回，完全可逆。
+    """
+    if not aimdo_enabled():
+        return 0, 0
+    cls = _dynamic_patcher_class()
+    if cls is None:
+        return 0, 0
+    freed = 0
+    n = 0
+    seen = set()
+    candidates = []
+    try:
+        for lm in list(comfy.model_management.current_loaded_models):
+            patcher = getattr(lm, "model", None)
+            if isinstance(patcher, cls) and id(patcher) not in seen:
+                seen.add(id(patcher))
+                candidates.append(patcher)
+    except Exception:
+        pass
+    try:
+        for obj in gc.get_objects():
+            if isinstance(obj, cls) and id(obj) not in seen:
+                seen.add(id(obj))
+                candidates.append(obj)
+    except Exception:
+        pass
+    for patcher in candidates:
+        try:
+            if not getattr(patcher, "is_dynamic", lambda: False)():
+                continue
+            r = int(patcher.partially_unload_ram(1e32) or 0)
+            if r > 0:
+                freed += r
+                n += 1
+        except Exception:
+            pass
+    if n > 0:
+        print(f"[净化] 🔓 释放主机锁页内存：{n} 个模型 / 约 {freed/1024**3:.2f} GB")
     return n, freed
 
 
@@ -641,12 +723,24 @@ def 执行深度清理(卸载模型=True, 清理缓存=True, 裁工作集_=False
             # _release_aimdo_vbar 的循环源就是这个列表 —— 放在 unload 后面调，
             # 列表已空，永远返回 0 个 0 字节（20261112 用户报「开了卸载也卸不掉」
             # 正是顺序反了：先摘了清单，腾页找不到模型）。先收页，再让 unload 摘 patcher。
+            if 裁工作集_:
+                try:
+                    _release_aimdo_pinned_ram()
+                except Exception as e:
+                    print(f"[净化] ⚠️ 锁页内存回收出错: {e}")
+
             try:
                 un, fr = _release_aimdo_vbar(aggressive=True)
                 卸载页数 += un
                 释放字节 += fr
             except Exception as e:
                 print(f"[净化] ⚠️ VBAR 回收出错: {e}")
+
+            if hasattr(模型管理器, "reset_cast_buffers"):
+                try:
+                    模型管理器.reset_cast_buffers()
+                except Exception:
+                    pass
 
             模型管理器.unload_all_models()
             try:
@@ -767,8 +861,24 @@ class BanZhang_VRAM_Cleaner_Node:
         except Exception:
             pass
 
+        aimdo_left = ""
+        try:
+            if aimdo_enabled():
+                import comfy_aimdo.control as _aimdo_ctl
+                _aimdo_bytes = int(_aimdo_ctl.get_total_vram_usage())
+                aimdo_left = f" | AIMDO剩余: {_aimdo_bytes/1024**3:.2f} GB"
+        except Exception:
+            pass
+        torch_left = ""
+        try:
+            if torch.cuda.is_available():
+                _torch_bytes = int(torch.cuda.memory_reserved())
+                torch_left = f" | Torch剩余: {_torch_bytes/1024**3:.2f} GB"
+        except Exception:
+            pass
         print(f"✨ [班长净化 v7.0] 结束 | VRAM: {gpu_used_after:.2f} GB | 释放: {gpu_diff:.2f} GB"
-              f" | VBAR卸载: {vbar_unloaded} 个 / 约 {vbar_freed/1024**3:.2f} GB")
+              f" | VBAR卸载: {vbar_unloaded} 个 / 约 {vbar_freed/1024**3:.2f} GB"
+              f"{aimdo_left}{torch_left}")
         if 内存前:
             print(f"   🧠 内存工作集: {内存前/1024**3:.2f} → {内存后/1024**3:.2f} GB"
                   f" | 释放: {(内存前-内存后)/1024**3:.2f} GB\n")
@@ -902,50 +1012,19 @@ class BanZhang_VRAM_Guard_Node:
     DESCRIPTION = """放在采样器（KSampler）之前：让模型管理器尽量留出指定显存，同时加快点停止的响应。沿用更高的已有预算；设 0 可还原预算，仅保留快速中断。"""
 
     def _apply_intrinsic_guard(self, input_data):
-        """中断守护：入口检测 + 标准 UNet 的 block 级 patch。
+        """中断守护：入口检测 + 标准 UNet / H3 的块级 patch（与多 LoRA/H3 显存优化共用幂等实现）。
 
         返回 (透传后的对象, 中断能力描述)。描述必须如实反映实际挂上了什么，
         否则日志会报告「已挂上」但实际没生效。
         """
-        try:
-            _check_interrupt()
-        except Exception:
-            _safe_force_clear_vram()
-            raise
-
-        is_model = (
-            input_data is not None
-            and hasattr(input_data, "get_model_object")
-            and hasattr(input_data, "add_object_patch")
-        )
-        if not is_model:
+        patched_model, kind = attach_fast_interrupt(input_data, clone=True, check_entry=True)
+        if kind == "not_model":
             hint = ("未接模型，本次不启用" if input_data is None
                     else "输入不是模型，本次不启用")
             return input_data, hint
 
-        patched_model = input_data.clone()
-
-        def _block_input_patch(h, _transformer_options):
-            try:
-                _check_interrupt()
-            except Exception:
-                _safe_force_clear_vram()
-                raise
-            return h
-
-        block_patched = False
-        h3_patched = False
-        try:
-            # 只有标准 UNet（openaimodel）会真正读取 input_block_patch，
-            # 用 input_blocks 属性精确判定，避免给 FLUX/H3 挂永不触发的 patch。
-            if hasattr(patched_model.model, "input_blocks"):
-                patched_model.set_model_input_block_patch(_block_input_patch)
-                block_patched = True
-            else:
-                h3_patched = BanZhang_VRAM_Guard_Node._patch_h3_block_interrupt(patched_model)
-        except Exception:
-            block_patched = False
-            h3_patched = False
+        block_patched = (kind == "unet")
+        h3_patched = (kind == "h3")
 
         if not BanZhang_VRAM_Guard_Node._patch_notified:
             if block_patched:
@@ -965,35 +1044,8 @@ class BanZhang_VRAM_Guard_Node:
 
     @staticmethod
     def _patch_h3_block_interrupt(patched_model):
-        """H3 块级中断：走原生 patches_replace 的 double_block 通道。
-
-        不占 blocks.*.forward 的 object patch 键，与显存优化/SLA 的块补丁分层共存；
-        该键已有替换者（其它补丁）时链在它外面，不覆盖。
-        已知限制：CUDA Graph 回放段不执行 Python 钩子，那些段靠入口检测兜底。
-        """
-        try:
-            dm = patched_model.get_model_object("diffusion_model")
-        except Exception:
-            return False
-        if "minimax" not in type(dm).__module__ or not getattr(dm, "blocks", None):
-            return False
-        existing = (patched_model.model_options.get("transformer_options", {})
-                    .get("patches_replace", {}).get("dit", {}))
-
-        def _make_wrap(inner):
-            def _guard_block(args, extra):
-                try:
-                    _check_interrupt()
-                except Exception:
-                    _safe_force_clear_vram()
-                    raise
-                return inner(args, extra) if inner is not None else extra["original_block"](args)
-            return _guard_block
-
-        for i in range(len(dm.blocks)):
-            patched_model.set_model_patch_replace(
-                _make_wrap(existing.get(("double_block", i))), "dit", "double_block", i)
-        return True
+        """保留静态方法签名以兼容外部调用，内部复用 core.banzhang_fast_terminate 实现。"""
+        return _patch_h3_block_interrupt(patched_model)
 
     def execute_guard(self, 预留容量_GB, **kwargs):
         input_data = kwargs.get("🔣 任意输入", None)

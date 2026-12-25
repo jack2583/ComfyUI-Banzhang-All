@@ -15,8 +15,11 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { rebuildMediaRackUI } from "./csglide_media_rack.js";
-import { viewURL, THUMB_SIZE, MAX_SLOTS } from "./csglide_rack_core.js";
-import { onRackChange, emitRackChange, castProject } from "./bz_rack.js";
+import { THUMB_SIZE, MAX_SLOTS } from "./csglide_rack_core.js";
+import { imagePreviewURL, refreshImagePreview } from "./csglide_rack_images.js";
+import { usedSets } from "./csglide_rack_refs.js";
+import { onCastChange, onDeskChange, onRackChange, emitRackChange, castProject,
+         isProjectSwitching, projectKeyOf, sameProjectKey } from "./bz_rack.js";
 import { pushSegText } from "./bz_seg.js";
 import { CSS } from "./csglide_tailref.css.js";
 
@@ -24,13 +27,16 @@ const NODE_ID = "CSGlideTailRefCS";
 const API = "/cglide/tailref";
 const RACK_ID = "CSGlideH3MediaRackCS";
 const DESK_ID = "CSGlideDeskCS";
+const IMAGE_LIMIT = 9; // 与 H3 的 _filter_refs_by_prompt 图片上限一致
 
-const STRIP_H = 30;         // 薄胶片条高度兜底值：实际以 CSS 渲染高度为准
+const STRIP_H = 34;         // 薄胶片条高度兜底值：实际以 CSS 渲染高度为准
 const MIN_WIN = 16;         // 最少可见帧数 = 缩放上限
 const ZOOM_MAX = 64;
 const BUF_MUL = 2.4;        // 胶片条取「可见窗口」的多少倍：平移时不必重取
-const MIN_WIDTH = 400;
-const FALLBACK_H = 248;     // 首挂 rAF 前测不到高度时的兜底面板高
+const DEFAULT_WIDTH = 540;  // 方案 A 默认宽：与 Tela 三采引擎（580px）并排协调
+const MIN_WIDTH = 360;
+const NARROW_W = 440;       // 窄于此宽度自动折为单栏，防止双卡挤压
+const FALLBACK_H = 340;     // 首挂 rAF 前测不到高度时的兜底面板高
 
 function injectCSS() {
   if (document.getElementById("bzt-css")) return;
@@ -143,7 +149,8 @@ function contrastItems(text) {
 
 function coreRef(text, hints = CORE_HINTS, strict = false) {
   const lines = String(text || "").split(/\r?\n/);
-  const def = lines.filter((l) => /@图片\s*\d+/.test(l) && /定义\s*为/.test(l));
+  const def = lines.filter((l) => /@图片\s*\d+/.test(l) && /定义\s*为/.test(l)
+    && (strict || !OPEN_HINTS.some((h) => l.includes(h))));
   for (const hint of hints) {
     const one = def.find((l) => l.includes(hint));
     if (one) { const r = fromDefine(one); if (r) return r; }
@@ -223,49 +230,40 @@ function buildPanel(node) {
   root.className = "bzt";
   root.innerHTML = `
     <div class="bz-bar">
-      <span class="bz-title">⏱ 参照图</span>
-      <span class="bz-sep">|</span>
+      <span class="bz-logo" aria-hidden="true">⏱</span>
+      <span class="bz-title">参照图替换</span>
       <span class="bz-meta">等待取片…</span>
-      <button class="bz-btn" type="button" data-a="pick"
+      <button class="bz-btn bz-btn-ink" type="button" data-a="pick"
         title="从 output 最近生成的成片里选一部，取到胶片条上挑帧">选取成片</button>
+      <button class="bz-btn bz-theme-btn" type="button" data-a="theme"
+        title="切换白瓷 / 暗室外观">☾ 暗室</button>
     </div>
     <div class="bz-pick" hidden></div>
-    <div class="bz-band">
-      <div class="bz-view" tabindex="0"
-        title="点一下跳到该帧 · 按住拖动搓动选帧 · 滚轮缩放 · Shift/中键拖动平移 · 双击适配 · ← → 微调（Shift 走 10 帧）">
-        <img class="bz-strip" alt="" hidden>
-        <div class="bz-empty">点右上「选取成片」后，在这里选帧</div>
-        <div class="bz-play" style="display:none"></div>
-        <div class="bz-bub"></div>
-      </div>
-      <div class="bz-trackrow">
-        <span class="bz-tc mono"></span>
-        <span class="bz-zoom"></span>
-        <button class="bz-mini" type="button" data-a="tail" disabled
-          title="跳到最后一帧：续接要的通常就是上一段的收尾画面">尾帧</button>
-      </div>
-    </div>
     <div class="bz-tabs">
       <button class="bz-tab" type="button" data-t="core"
-        title="本段的空间关系参照图：换成本片选中的那一帧">空间关系参照图</button>
+        title="本段的空间关系参照图：换成本片选中的那一帧"><i class="bz-tab-dot"></i><span>空间关系参照图</span></button>
       <button class="bz-tab" type="button" data-t="open"
-        title="本段开头的构图参照：把上一段的收尾画面给这一段当开头参照">开场构图</button>
+        title="本段开头的构图参照：把上一段的收尾画面给这一段当开头参照"><i class="bz-tab-dot"></i><span>开场构图</span></button>
     </div>
     <div class="bz-seam">
       <div class="bz-card">
-        <div class="bz-cl">源帧 · 上一段成片</div>
+        <div class="bz-card-hd">
+          <div class="bz-cl"><b>源帧</b> · 上一段成片</div>
+        </div>
         <div class="bz-vframe dash bz-srcframe">
           <img class="bz-pic" alt="选中帧" hidden>
           <div class="bz-stripzoom" hidden></div>
           <div class="bz-vcap">取片后显示所选帧</div>
-          <button class="bz-nav bz-nav-l" type="button" data-d="-1" disabled>‹</button>
-          <button class="bz-nav bz-nav-r" type="button" data-d="1" disabled>›</button>
+          <button class="bz-nav bz-nav-l" type="button" data-d="-1" disabled title="上一帧 (←)">‹</button>
+          <button class="bz-nav bz-nav-r" type="button" data-d="1" disabled title="下一帧 (→)">›</button>
         </div>
         <div class="bz-vm"><span class="bz-fnum mono">—</span></div>
       </div>
       <button class="bz-mid" type="button" data-a="go" disabled title="用源帧替换目标参照图">→</button>
       <div class="bz-card">
-        <div class="bz-cl">目标 · <b class="bz-tgt">识别中…</b></div>
+        <div class="bz-card-hd">
+          <div class="bz-cl">目标 · <b class="bz-tgt">识别中…</b></div>
+        </div>
         <div class="bz-vframe dash bz-tgtframe">
           <img class="bz-tgtpic" alt="目标参照图" hidden>
           <div class="bz-vcap bz-tgtcap">—</div>
@@ -274,14 +272,48 @@ function buildPanel(node) {
         <div class="bz-vm"><span class="bz-tgtname">—</span></div>
       </div>
     </div>
-    <div class="bz-msg">先取片，再点替换</div>
+    <div class="bz-band">
+      <div class="bz-view" tabindex="0"
+        title="点一下跳到该帧 · 按住拖动搓动选帧 · 滚轮缩放 · Shift/中键拖动平移 · 双击适配 · ← → 微调（Shift 走 10 帧）">
+        <img class="bz-strip" alt="" hidden>
+        <div class="bz-empty">点右上「选取成片」或直接拖入外部视频选帧</div>
+        <div class="bz-play" style="display:none"></div>
+        <div class="bz-bub mono"></div>
+      </div>
+      <div class="bz-trackrow">
+        <span class="bz-tc mono"></span>
+        <span class="bz-zoom mono"></span>
+        <div class="bz-steps">
+          <button class="bz-mini mono" type="button" data-step="-10" disabled title="后退 10 帧">-10</button>
+          <button class="bz-mini mono" type="button" data-step="-1" disabled title="后退 1 帧">-1</button>
+          <button class="bz-mini mono" type="button" data-step="1" disabled title="前进 1 帧">+1</button>
+          <button class="bz-mini mono" type="button" data-step="10" disabled title="前进 10 帧">+10</button>
+        </div>
+        <button class="bz-mini bz-tail-btn" type="button" data-a="tail" disabled
+          title="跳到最后一帧：续接要的通常就是上一段的收尾画面">跳尾帧</button>
+      </div>
+    </div>
+    <div class="bz-console">
+      <span class="bz-con-tag"><code>&gt;_</code><span>接缝控制台</span></span>
+      <span class="bz-status-pill is-idle">待取片</span>
+      <div class="bz-msg">先取片或拖入外部视频，再点替换</div>
+    </div>
+    <div class="bz-drop-mask" hidden>
+      <div class="bz-drop-ico">🎬</div>
+      <div class="bz-drop-title">松手载入外部视频选帧</div>
+      <div class="bz-drop-sub">支持 MP4 / MOV / MKV / WEBM / AVI · 自动定位尾帧</div>
+    </div>
+    <input class="bz-file-in" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v" hidden>
   `;
 
   const el = {
     tabs: [...root.querySelectorAll(".bz-tab")],
     meta: root.querySelector(".bz-meta"),
     pick: root.querySelector('[data-a="pick"]'),
+    themeBtn: root.querySelector('[data-a="theme"]'),
     pickList: root.querySelector(".bz-pick"),
+    dropMask: root.querySelector(".bz-drop-mask"),
+    fileIn: root.querySelector(".bz-file-in"),
     view: root.querySelector(".bz-view"),
     strip: root.querySelector(".bz-strip"),
     empty: root.querySelector(".bz-empty"),
@@ -289,6 +321,7 @@ function buildPanel(node) {
     bub: root.querySelector(".bz-bub"),
     tc: root.querySelector(".bz-tc"),
     zoomTxt: root.querySelector(".bz-zoom"),
+    steps: [...root.querySelectorAll("[data-step]")],
     tail: root.querySelector('[data-a="tail"]'),
     srcFrame: root.querySelector(".bz-srcframe"),
     pic: root.querySelector(".bz-pic"),
@@ -303,8 +336,23 @@ function buildPanel(node) {
     tgtCap: root.querySelector(".bz-tgtcap"),
     tgtName: root.querySelector(".bz-tgtname"),
     badge: root.querySelector(".bz-vbadge"),
+    statusPill: root.querySelector(".bz-status-pill"),
     msg: root.querySelector(".bz-msg"),
   };
+
+  function applyTheme(dark) {
+    root.classList.toggle("is-dark", !!dark);
+    if (el.themeBtn) el.themeBtn.textContent = dark ? "☀ 白瓷" : "☾ 暗室";
+  }
+  applyTheme(node.properties?.bztTheme === "dark");
+  if (el.themeBtn) {
+    el.themeBtn.onclick = () => {
+      const nextDark = !root.classList.contains("is-dark");
+      node.properties = node.properties || {};
+      node.properties.bztTheme = nextDark ? "dark" : "light";
+      applyTheme(nextDark);
+    };
+  }
 
   let st = readState(node);
   let busy = false;
@@ -318,13 +366,31 @@ function buildPanel(node) {
   let creating = false;    // 正在自动建开场构图栏：改文案会引发重绘，挡递归
   let openFailed = false;  // 建栏失败过：不再自动重试，等用户再点一次标签
   let lineFixKey = "";     // 补写文案行的去重键（同一段+同一栏只补一次）
-  let tgtShown = "";       // 右卡已加载的 file，相同不重设 src
+  let tgtShown = "";       // 含预览版本的地址，相同不重设 src
+  let targetMatches = false;
   let tgtLoaded = false;   // 右卡当前 src 是否已加载完成
   let tgtWired = false;    // 目标栏位接了端口：file 会被端口值覆盖，替换不落地
   let tgtNoLine = false;   // 开场构图栏还在，但文案里那一行没了：模型看不到这张图
   let errMsg = "";         // 异步操作的错误：paint 重绘不得把它盖掉
   let noteMsg = "";        // 一次性回执（跨段还原：眼前这一段看不出变化，得说一句）
   let noteTimer = 0;
+  let stripTimer = 0;      // 滚轮缩放时防抖拉胶片条，避免高频滚轮堵死后端 2 并发解码
+  let writeTimer = 0;      // 键盘/按钮连续微调防抖落盘，避免每次按键全图 serialize
+
+  function scheduleWriteState() {
+    clearTimeout(writeTimer);
+    writeTimer = setTimeout(() => {
+      writeTimer = 0;
+      writeState(node, st);
+    }, 350);
+  }
+  function flushWriteState() {
+    if (writeTimer) {
+      clearTimeout(writeTimer);
+      writeTimer = 0;
+    }
+    writeState(node, st);
+  }
 
   /* ---------- 几何：时间 ↔ 像素 ---------- */
 
@@ -368,8 +434,9 @@ function buildPanel(node) {
   /* ---------- 胶片条 ---------- */
 
   /* 取「可见窗口」的 BUF_MUL 倍铺进去：窗口在缓冲里移动时只改 left，
-     不必重新抽帧，平移才跟手。缓冲起点按格对齐。 */
-  function ensureStrip(L) {
+     不必重新抽帧，平移才跟手。缓冲起点按格对齐。
+     opts.debounce=true（滚轮缩放中）先用旧图即时拉伸，120ms 停手后再发请求。 */
+  function ensureStrip(L, opts) {
     if (!st.video) { el.strip.hidden = true; el.empty.style.display = ""; return; }
     el.empty.style.display = "none";
     el.strip.hidden = false;
@@ -380,23 +447,41 @@ function buildPanel(node) {
     const stale = !buf || buf.key !== st.video || buf.cellW !== L.cellW ||
       L.start < buf.start + slack || L.start + L.winF > buf.end - slack;
     if (stale) {
-      const g = Math.max(1, Math.round(L.cellF));
-      let s = clamp(L.start - (bufF - L.winF) / 2, 0, Math.max(0, total - bufF));
-      s = Math.min(Math.floor(s / g) * g, Math.max(0, total - bufF));
-      const e = Math.min(total - 1, s + bufF - 1);
-      const cols = clamp(Math.round(((e - s + 1) / Math.max(1, L.winF)) * L.cols), 3, 48);
-      /* 请求宽度乘 DPR：不乘的话高分屏上每格只有 CSS 像素，胶片条发糊。
-         上限与后端 _sprite 的 clamp 对齐（400）。buf.cellW 仍存 CSS 像素，
-         它是「同一窗口宽度」的判定依据，不该随屏变化。 */
-      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-      const srcW = clamp(Math.round(L.cellW * dpr), 24, 400);
-      const src = `${API}/sprite?video=${encodeURIComponent(st.video)}` +
-        `&start=${Math.round(s)}&end=${Math.round(e)}&cols=${cols}&w=${srcW}&t=${stamp}`;
-      buf = { start: s, end: e, cols, cellW: L.cellW, key: st.video, src };
-      el.strip.src = src;
+      const fetchNow = () => {
+        const curL = layout();
+        if (!curL || !st.video) return;
+        const curBufF = Math.min(st.total, Math.max(curL.winF, curL.winF * BUF_MUL));
+        const g = Math.max(1, Math.round(curL.cellF));
+        let s = clamp(curL.start - (curBufF - curL.winF) / 2, 0, Math.max(0, st.total - curBufF));
+        s = Math.min(Math.floor(s / g) * g, Math.max(0, st.total - curBufF));
+        const e = Math.min(st.total - 1, s + curBufF - 1);
+        const cols = clamp(Math.round(((e - s + 1) / Math.max(1, curL.winF)) * curL.cols), 3, 48);
+        /* 请求宽度乘 DPR：不乘的话高分屏上每格只有 CSS 像素，胶片条发糊。
+           上限与后端 _sprite 的 clamp 对齐（400）。buf.cellW 仍存 CSS 像素，
+           它是「同一窗口宽度」的判定依据，不该随屏变化。 */
+        const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+        const srcW = clamp(Math.round(curL.cellW * dpr), 24, 400);
+        const src = `${API}/sprite?video=${encodeURIComponent(st.video)}` +
+          `&start=${Math.round(s)}&end=${Math.round(e)}&cols=${cols}&w=${srcW}&t=${stamp}`;
+        buf = { start: s, end: e, cols, cellW: curL.cellW, key: st.video, src };
+        el.strip.src = src;
+        el.strip.style.left = `${(buf.start - curL.start) * curL.ppf}px`;
+        el.strip.style.width = `${Math.max(1, buf.end - buf.start) * curL.ppf}px`;
+      };
+      if (opts?.debounce && buf && buf.key === st.video) {
+        clearTimeout(stripTimer);
+        stripTimer = setTimeout(() => { stripTimer = 0; fetchNow(); }, 120);
+      } else {
+        clearTimeout(stripTimer);
+        stripTimer = 0;
+        fetchNow();
+        return;
+      }
     }
-    el.strip.style.left = `${(buf.start - L.start) * L.ppf}px`;
-    el.strip.style.width = `${Math.max(1, buf.end - buf.start) * L.ppf}px`;
+    if (buf) {
+      el.strip.style.left = `${(buf.start - L.start) * L.ppf}px`;
+      el.strip.style.width = `${Math.max(1, buf.end - buf.start) * L.ppf}px`;
+    }
   }
 
   el.strip.onload = () => {
@@ -415,26 +500,39 @@ function buildPanel(node) {
   let pvHiWant = false;
   let pvShown = -1;
   let pvShownHi = false;
+  let pvSeq = 0;
 
   function pumpPreview() {
-    if (pvBusy) return;
+    if (pvBusy || !st.video) return;
     const f = pvWant;
     const hi = pvHiWant;
+    const seq = ++pvSeq;
+    const videoKey = st.video;
     pvBusy = true;
     const img = new Image();
     const settle = (ok) => {
       pvBusy = false;
+      if (seq !== pvSeq || videoKey !== st.video) {
+        if (st.video && pvWant >= 0) pumpPreview();
+        return;
+      }
       if (pvWant !== f || pvHiWant !== hi) { pumpPreview(); return; }
       if (ok) {
         el.pic.src = img.src;
+        el.srcFrame.classList.remove("bz-err");
         pvShown = f;
         pvShownHi = hi;
+      } else {
+        el.pic.hidden = true;
+        el.srcFrame.classList.add("dash", "bz-err");
+        el.srcCap.style.display = "";
+        el.srcCap.textContent = "该帧解码失败（片源可能已移动或损坏）";
       }
     };
     img.onload = () => settle(true);
     img.onerror = () => settle(false);
     img.src = `${API}/preview?video=${encodeURIComponent(st.video)}` +
-      `&frame=${f}&w=${hi ? 480 : 280}`;
+      `&frame=${f}&w=${hi ? 480 : 280}&t=${stamp}`;
   }
 
   function showFrame(f, hi) {
@@ -517,6 +615,20 @@ function buildPanel(node) {
     try { emitRackChange({ node: rw.rack?.id, reason: "tailref" }); } catch (_) {}
   }
 
+  // 去掉开场声明后仍在使用的编号，不能拿来补行或自动建栏。
+  function imageUsage(key, slots, keepOpen = false) {
+    const w = findNode(DESK_ID)?.widgets?.find((x) => x.name === "desk_data");
+    const d = JSON.parse(w?.value || "{}");
+    const text = String(d.segs?.[key] || "");
+    const rest = keepOpen ? text : text.split(/\r?\n/).filter((l) =>
+      !(/@图片\s*\d+\s*定义\s*为/.test(l) && OPEN_HINTS.some((h) => l.includes(h)))).join("\n");
+    return usedSets([d.global || "", rest].join("\n"), slots, d.alias === true).images;
+  }
+
+  function freeForOpen(slot, i, used) {
+    return !used.has(i) && !slot?.file && !slot?.wired && !slot?.manualFile && !slot?.alias?.length;
+  }
+
   function targetState(kind = "core") {
     const core = readCoreFrame(kind);
     if (core.error) return { err: core.error };
@@ -535,13 +647,29 @@ function buildPanel(node) {
          定位不能绑在一行文案上 —— 行是会丢的，栏不会。noLine 只用来提示
          "模型看不到这张图"。 */
       const slot = g.index > 0 ? r.data.slots?.images?.[g.index - 1] : null;
-      if (slot) {
+      const used = imageUsage(core.segKey, r.data.slots);
+      if (slot && !used.has(g.index - 1) && used.size < IMAGE_LIMIT &&
+          (freeForOpen(slot, g.index - 1, used) || (g.replaced && slot.file === g.file && g.segWrite === r.cur))) {
         return { core: { ...core, index: g.index, alias: g.alias || "开场构图参考", noLine: true },
                  slot, rw: r.rw, data: r.data };
       }
       return { need: true, core, rw: r.rw, data: r.data };
     }
-    return { core, slot: r.data.slots?.images?.[core.index - 1], rw: r.rw, data: r.data };
+    const slot = r.data.slots?.images?.[core.index - 1];
+    if (kind === "open") {
+      const used = imageUsage(core.segKey, r.data.slots);
+      if (used.size >= IMAGE_LIMIT) return { err: "开场构图会超过 9 张参考图上限，请先减少图片引用", core };
+      if (used.has(core.index - 1)) {
+        return { err: `@图片${core.index} 还被其他文案引用，点「开场构图」改用空栏`,
+          relocate: true, core, rw: r.rw, data: r.data };
+      }
+    } else if (core.current) {
+      const refs = [...imageUsage(core.segKey, r.data.slots, true)].sort((a, b) => a - b);
+      if (refs.indexOf(core.index - 1) >= IMAGE_LIMIT) {
+        return { err: `@图片${core.index} 超出前 9 张引用，采样会跳过，请先减少图片引用`, core };
+      }
+    }
+    return { core, slot, rw: r.rw, data: r.data };
   }
 
   /* ---------- 开场构图：自动建一栏 + 自动写一行文案 ---------- */
@@ -645,6 +773,9 @@ function buildPanel(node) {
     const dot = /[。.]\s*$/.test(anchor) ? "。" : "";
     /* 编号以行里写的为准：用户手改过编号就跟他的，不硬换成栏号 */
     const m = lines[at].match(/@图片\s*(\d+)/);
+    // 只整理本节点生成的固定句。自定义说明和同一行的其他内容原样保留。
+    const body = lines[at].trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replace(/[。.]$/, "");
+    if (m && body !== openLine(Number(m[1])) && body !== openLine(Number(m[1])).split("（")[0]) return null;
     const want = prefix + openLine(m ? Number(m[1]) : index) + dot;
     if (lines[at].trim() === want.trim()) return null;
     lines[at] = want;
@@ -686,6 +817,14 @@ function buildPanel(node) {
   function repairOpenLine(kind) {
     if (kind !== "open") return;
     const t = targetState("open");
+    if ((t.need || t.relocate) && !creating && !openFailed && !st.tg.open.replaced) {
+      creating = true;
+      try {
+        const error = createOpenSlot(t);
+        if (error) { openFailed = true; setMsg(error, "err"); }
+      } finally { creating = false; }
+      return;
+    }
     if (t.err || t.need || t.idle || !t.core) return;
     if (t.core.noLine) {
       const k = `${t.core.segKey}:${t.core.index}`;
@@ -702,38 +841,51 @@ function buildPanel(node) {
     }
   }
 
-  /* 媒体架末尾追加一空栏（与手动「＋ 添加」同一写法 push({})），把栏号写进
-     文案。栏号 = 追加后的长度，永不写死 —— 写死必然跟别的参照图撞车。 */
-  function createOpenSlot() {
-    const t = targetState("open");
-    if (t.err) return t.err;
-    if (!t.need) return "";
+  /* 只有点开场构图时才调整编号。优先复用未占用的空栏，没有才追加。 */
+  function createOpenSlot(t) {
     const images = t.data.slots?.images;
     if (!Array.isArray(images)) return "媒体架没有图片槽位";
-    if (images.length >= MAX_SLOTS) return `图片槽位已达上限 ${MAX_SLOTS} 个，先清理再建`;
+    const used = imageUsage(t.core.segKey, t.data.slots);
+    if (used.size >= IMAGE_LIMIT) return "已引用 9 张图片，请先减少一张，再点开场构图";
 
     /* 优先复用第一个空槽：架子里往往堆着一串没用过的空位（实测有 49 个槽、
        最后一格有图的才 33），继续往后追加会让新栏飘到第 50 格，
        用户既找不到、看着也像跳号。 */
     let idx = images.findIndex((s) => !s || !s.file);
+    if (idx >= 0 && !freeForOpen(images[idx], idx, used)) {
+      idx = images.findIndex((s, i) => i > idx && freeForOpen(s, i, used));
+    }
+    const desk = deskBinding(true);
+    if (!desk || desk.key !== t.core.segKey || (t.data.cur && t.data.cur !== desk.key)) {
+      return "文案台和媒体架尚未切到同一段，请稍后再点开场构图";
+    }
     const added = idx < 0;
-    if (added) { images.push({}); idx = images.length - 1; }
+    if (added) {
+      if (images.length >= MAX_SLOTS || used.has(images.length)) return "没有可用空栏，请先整理媒体架和文案编号";
+      images.push({}); idx = images.length - 1;
+    }
+    const n = idx + 1;
+    let text = desk.text;
+    if (t.relocate) {
+      // 只改独立开场定义中的编号，不重写用户的描述、角色定义或其他段。
+      const lines = text.split("\n");
+      const hits = lines.filter((l) => coreRef(l, OPEN_HINTS, true)?.index === t.core.index);
+      if (hits.length !== 1 || (hits[0].match(/@图片/g) || []).length !== 1) {
+        if (added) images.pop();
+        return "开场构图定义不唯一，请在文案台将它单独写成一行";
+      }
+      text = lines.map((l) => l === hits[0] ? l.replace(/@图片\s*\d+/, `@图片${n}`) : l).join("\n");
+    } else text = insertOpenLine(text, n);
     /* 先把栏号记进这一路：文案行万一没留住，替换/还原照样找得到这一栏 */
     st.tg.open.index = idx + 1;
     st.tg.open.alias = "开场构图参考";
-    const n = idx + 1;   // 段快照由 commit 自己 snapshot，不用手工双写
-
-    const desk = findNode(DESK_ID);
-    const dw = desk?.widgets?.find((x) => x.name === "desk_data");
-    let d = {};
-    try { d = JSON.parse(dw?.value || "{}"); } catch (_) { d = {}; }
-    const okDesk = writeDeskSeg(t.core.segKey,
-      insertOpenLine((d.segs || {})[t.core.segKey] || "", n));
+    const okDesk = writeDeskSeg(t.core.segKey, text);
 
     /* 建完必须立刻能认到，否则这次不算数：把栏撤回去。
        不撤的话「认不到」会在每次重绘时被当成「还没建」，一栏一栏往上堆。 */
     const again = targetState("open");
-    if (!okDesk || again.err || again.need) {
+    if (!okDesk || again.core?.index !== n || again.err || again.need) {
+      if (okDesk && deskBinding()?.text === text) writeDeskSeg(t.core.segKey, desk.text);
       if (added) images.pop();        // 复用来的空槽没被改动，不用复原
       st.tg.open.index = 0;          // 栏都撤了，栏号也作废
       st.tg.open.alias = "";
@@ -742,7 +894,7 @@ function buildPanel(node) {
                      : "建栏后仍认不到开场构图行，已撤回";
     }
     openFailed = false;
-
+    writeState(node, st);
     commitRack(t.rw, t.data);
     scrollRackTo(t.rw.rack, n);
     return "";
@@ -752,12 +904,13 @@ function buildPanel(node) {
      没文案台 / 没参照图行 / 栏位不存在 / 文件读不到 / 替换记录属于别的段，
      都在按下按钮之前直接摆在脸上。空栏位是**可写**的（源帧直接落进去）。 */
   function paintTarget() {
+    targetMatches = false;
     el.tgtPic.hidden = true;
     el.tgtFrame.classList.remove("bz-err");
     el.badge.classList.remove("hot");
     tgtWired = false;
     tgtNoLine = false;
-    let t = targetState(st.cur);
+    const t = targetState(st.cur);
 
     /* 已撤销（点过还原）：行和栏都撤了，绝不在这里自动重建 —— 一重建就等于
        把刚删的文案行补回去。重新启用只有一个入口：点一下「开场构图」标签。 */
@@ -770,43 +923,15 @@ function buildPanel(node) {
       return false;
     }
 
-    /* 开场构图这一路还没建栏：就地备好（媒体架加一栏 + 文案插一行），再认一次。
-       建栏会改文案台，可能反过来触发本面板重绘 —— creating 挡住递归；
-       失败过就到此为止，不跟着每次重绘反复尝试。 */
-    if (t.need && (creating || openFailed)) {
+    /* 重绘和切段只展示状态，不能代替用户占栏、写文案。 */
+    if (t.need) {
       el.tgt.textContent = "未建栏";
       el.tgtFrame.classList.add("dash");
-      el.tgtCap.textContent = openFailed
-        ? "开场构图栏没建成，在文案台选中明确的段后再点一次「开场构图」" : "";
+      el.tgtCap.textContent = openFailed ? errMsg : "点「开场构图」选择可用空栏";
       el.tgtName.textContent = "—";
       el.badge.style.display = "none";
       return false;
     }
-    if (t.need && !creating) {
-      creating = true;
-      const err = createOpenSlot();
-      creating = false;
-      if (err) {
-        el.tgt.textContent = "建栏失败";
-        el.tgtFrame.classList.add("dash", "bz-err");
-        el.tgtCap.textContent = err;
-        el.tgtName.textContent = "—";
-        el.badge.style.display = "none";
-        return false;
-      }
-      t = targetState(st.cur);
-      if (t.err || t.need) {
-        el.tgt.textContent = "未识别";
-        el.tgtFrame.classList.add("dash");
-        el.tgtCap.textContent = t.err || "建栏后仍认不到开场构图行，手动加一行试试";
-        el.tgtName.textContent = "—";
-        el.badge.style.display = "none";
-        return false;
-      }
-    } else if (t.need) {
-      return false;                 // 重绘递归里二次进来，交给外层那次处理
-    }
-
     if (t.err) {
       el.tgt.textContent = "未识别";
       el.tgtFrame.classList.add("dash");
@@ -853,10 +978,14 @@ function buildPanel(node) {
     el.tgtName.textContent = (t.slot.alias || shortName(t.slot.file)) + segTag +
       (tgtWired ? " · 端口覆盖" : "");
     const file = t.slot.file;
-    if (tgtShown !== file) {
-      tgtShown = file;
+    const record = tg();
+    targetMatches = record.replaced && record.file === file && record.index === t.core.index
+      && (!record.segWrite || record.segWrite === t.data.cur);
+    const url = imagePreviewURL(t.rw.rack, file, THUMB_SIZE);
+    if (tgtShown !== url) {
+      tgtShown = url;
       tgtLoaded = false;
-      el.tgtPic.src = viewURL(file, THUMB_SIZE);
+      el.tgtPic.src = url;
     } else if (tgtLoaded) {
       el.tgtPic.hidden = false;   // 重绘时别把已加载的图藏掉
     }
@@ -865,7 +994,7 @@ function buildPanel(node) {
     if (tgtWired) {
       el.badge.textContent = "端口";
       el.badge.classList.add("hot");
-    } else if (tg().replaced) {
+    } else if (targetMatches) {
       el.badge.textContent = "已替换";
       el.badge.classList.add("hot");
     } else {
@@ -888,9 +1017,186 @@ function buildPanel(node) {
     el.tgtCap.textContent = "目标文件读不到";
   };
 
-  /* 媒体架一 commit 就广播（换新文件/切段/排序），右卡跟着刷新；
-     本节点卸载时解绑，不留窗口监听。 */
-  const offRack = onRackChange(() => { tgtShown = ""; paintTarget(); });
+  /* 只撤销本节点还持有的文件。用户换图、清空或同名上传后，旧记录不再有写权限。 */
+  const boundURLs = new WeakMap();
+  function ownsImage(g, rack, slot) {
+    return !!g.file && slot?.file === g.file && (!boundURLs.has(g) ||
+      boundURLs.get(g) === imagePreviewURL(rack, g.file, THUMB_SIZE));
+  }
+
+  function releaseRecord(g) {
+    boundURLs.delete(g);
+    Object.assign(g, { replaced: false, origFile: "", hadOrig: false, file: "",
+      segWrite: "", segName: "", project: "", deskKey: "", appliedFrame: null });
+  }
+
+  function deskBinding(allowNew = false) {
+    const desk = findNode(DESK_ID);
+    const raw = desk?.widgets?.find((w) => w.name === "desk_data")?.value;
+    if (!raw || isProjectSwitching()) return null;
+    let d;
+    try { d = JSON.parse(raw); } catch (_) { return null; }
+    const key = d?.chain?.clip || d?.chain?.shot;
+    if (!key || (!allowNew && typeof d.segs?.[key] !== "string")) return null;
+    return { desk, key, name: d.chain.name || "", text: d.segs?.[key] || "" };
+  }
+
+  function sameBinding(g, d, r) {
+    const project = g.project || (g.segName !== g.segWrite ? g.segName : "");
+    return g.replaced && g.segWrite === r.cur && (g.deskKey || g.segWrite) === d.key
+      && (!project || project === d.name)
+      && (!r.data.chain?.name || r.data.chain.name === d.name);
+  }
+
+  function refIndex(text, kind) {
+    const open = kind === "open";
+    return coreRef(text, open ? OPEN_HINTS : CORE_HINTS, open)?.index || 0;
+  }
+
+  // 文案通知也会在切段、灌库时触发。只有同一编辑框的一次真实编辑才能还原旧图。
+  function reconcile(before = null) {
+    if (busy || creating || (!st.tg.core.replaced && !st.tg.open.replaced)) return;
+    const d = deskBinding(), r = rackData();
+    if (!d || !r?.rw.g || (before && (before.desk !== d.desk || before.key !== d.key ||
+        before.name !== d.name || before.text === d.text))) return;
+    const restored = [], detached = [];
+    for (const kind of ["core", "open"]) {
+      const g = st.tg[kind];
+      if (!sameBinding(g, d, r)) continue;
+      const slot = r.data.slots?.images?.[g.index - 1];
+      if (slot?.wired) continue;
+      if (!ownsImage(g, r.rw.rack, slot)) {
+        detached.push(g.index);
+      } else {
+        if (!before || refIndex(before.text, kind) !== g.index ||
+            refIndex(d.text, kind) === g.index || (g.hadOrig !== false && !g.origFile)) continue;
+        slot.file = g.hadOrig === false ? "" : g.origFile;
+        refreshImagePreview(r.rw.rack, slot.file);
+        restored.push(g.index);
+      }
+      releaseRecord(g);
+      if (kind === "open") {
+        g.revoked = !refIndex(d.text, kind);
+        lineFixKey = "";
+      }
+    }
+    if (!restored.length && !detached.length) return;
+    writeState(node, st);
+    errMsg = "";
+    if (restored.length) {
+      commitRack(r.rw, r.data);
+      if (r.cur && r.rw.g.saveSegRack?.(r.cur) === false) {
+        setMsg("旧栏已还原，但未排入保存，切段前请核对媒体架", "err");
+        return;
+      }
+    }
+    flashNote([restored.length && `已还原第 ${restored.join("、")} 栏`,
+      detached.length && `第 ${detached.join("、")} 栏已手动更改，已解除替换`].filter(Boolean).join(" · "));
+  }
+
+  const editEvents = new AbortController();
+  const capture = { capture: true, signal: editEvents.signal };
+  let editing = null;
+  function beginEdit(e) {
+    if (busy || creating || editing || (!st.tg.core.replaced && !st.tg.open.replaced)) return;
+    const ed = e.target.closest?.(".gcast-ed.d-seg");
+    if (!ed || !findNode(DESK_ID)?.deskUI?.root?.contains(ed)) return;
+    const before = deskBinding();
+    if (before) editing = { ed, before };
+  }
+  function finishEdit() {
+    if (!editing) return;
+    if (editing.composing) { editing.finish = true; return; }
+    const { before, ed } = editing;
+    editing = null;
+    if (!ed.isConnected || ed.textContent.replace(/\r\n/g, "\n") !== deskBinding()?.text.replace(/\r\n/g, "\n")) return;
+    reconcile(before);
+    syncTarget();
+  }
+  for (const event of ["input", "paste"]) {
+    document.addEventListener(event, beginEdit, capture);
+  }
+  document.addEventListener("compositionstart", (e) => {
+    beginEdit(e);
+    if (editing?.ed === e.target) editing.composing = true;
+  }, capture);
+  document.addEventListener("compositionend", (e) => {
+    const edit = editing;
+    if (edit?.ed !== e.target) return;
+    // 冒泡时编辑器已经预约了下一帧提交拼音结果，核对排在它之后。
+    requestAnimationFrame(() => {
+      if (edit !== editing || editEvents.signal.aborted) return;
+      edit.composing = false;
+      if (edit.finish) finishEdit();
+    });
+  }, { signal: editEvents.signal });
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") finishEdit();
+    else if (e.key === "Enter" || e.key === "Tab" || ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key))) beginEdit(e);
+  }, capture);
+  document.addEventListener("focusout", (e) => {
+    if (editing?.ed === e.target) finishEdit();
+  }, capture);
+  // 画布会阻止默认聚焦，点空白处不一定触发失焦。
+  let ignoreMidClick = false;
+  document.addEventListener("pointerdown", (e) => {
+    ignoreMidClick = false;
+    if (!editing || editing.ed.contains(e.target) || e.target.closest?.(".gcast-ac")) return;
+    const wasRestore = tg().replaced && el.mid.contains(e.target);
+    finishEdit();
+    // 同一次点击不能从「还原」变成覆盖新栏的「替换」。
+    ignoreMidClick = wasRestore && !tg().replaced;
+  }, capture);
+
+  const syncTarget = () => {
+    if (!creating && !busy) paintAction();
+  };
+  const offRack = onRackChange((event) => {
+    if (event?.node != null && String(event.node) !== String(findNode(RACK_ID)?.id)) return;
+    if (event?.reason?.includes("commit")) reconcile();
+    syncTarget();
+  });
+  const offDesk = onDeskChange(syncTarget);
+  /* 工程级隔离：新建/切换工程时无论节点是否折叠，一律清空上个项目的视频、选中帧与替换绑定。 */
+  function resetForProject(nextKey, nextName) {
+    releaseRecord(st.tg.core);
+    releaseRecord(st.tg.open);
+    st.tg.core.frame = -1;
+    st.tg.open.frame = -1;
+    st.video = "";
+    st.frame = -1;
+    st.total = 0;
+    st.w = 0;
+    st.h = 0;
+    st.name = nextName || "";
+    st.project_key = nextKey || "";
+    errMsg = "";
+    noteMsg = "";
+    tgtShown = "";
+    if (el.srcImg) { el.srcImg.removeAttribute("src"); el.srcImg.style.display = "none"; }
+    if (el.strip) el.strip.hidden = true;
+    writeState(node, st);
+    if (!creating) paint();
+  }
+  const _initCast = castProject(node);
+  const _initKey = projectKeyOf(_initCast);
+  if (_initKey && !st.project_key) st.project_key = _initKey;
+  const offCast = onCastChange((d) => {
+    if (!node.graph || !d) return;
+    const cp = castProject(node);
+    const nextKey = projectKeyOf({ uid: d.uid || cp?.uid, name: d.name || cp?.name });
+    if (d.reason === "project" || d.reason === "project_switch") {
+      resetForProject(nextKey, d.name || cp?.name || "");
+      return;
+    }
+    if (nextKey && st.project_key && !sameProjectKey(st.project_key, nextKey)) {
+      console.warn("[隔离] 参照图替换检测到工程身份变化，已清空旧工程视频与替换记录:", st.project_key, "→", nextKey);
+      resetForProject(nextKey, d.name || cp?.name || "");
+    } else if (nextKey && !st.project_key) {
+      st.project_key = nextKey;
+    }
+  });
 
   /* ---------- 绘制 ---------- */
 
@@ -909,8 +1215,28 @@ function buildPanel(node) {
   }
 
   function renderMsg(text, cls) {
-    el.msg.className = cls ? `bz-msg bz-${cls}` : "bz-msg";
+    el.msg.className = cls ? `bz-msg bz-${cls} ${cls}` : "bz-msg";
     el.msg.textContent = text;
+    if (el.statusPill) {
+      const has = !!st.video && st.total > 1;
+      const g = tg();
+      if (cls === "err") {
+        el.statusPill.className = "bz-status-pill is-err";
+        el.statusPill.textContent = "异常";
+      } else if (busy) {
+        el.statusPill.className = "bz-status-pill is-warn";
+        el.statusPill.textContent = "处理中";
+      } else if (g.replaced) {
+        el.statusPill.className = "bz-status-pill";
+        el.statusPill.textContent = "已替换";
+      } else if (has) {
+        el.statusPill.className = "bz-status-pill";
+        el.statusPill.textContent = "就绪";
+      } else {
+        el.statusPill.className = "bz-status-pill is-idle";
+        el.statusPill.textContent = "待取片";
+      }
+    }
   }
 
   /* 异步操作（取片/替换/还原）的错误要活到下一次成功操作：withBusy 的
@@ -934,6 +1260,9 @@ function buildPanel(node) {
      时间轴只有一条，st.frame 是它的当前帧 —— 不按路分开存，切一次标签
      就把另一路选好的帧弄丢了。 */
   function setCur(kind) {
+    if (busy) return;
+    openFailed = false;
+    errMsg = noteMsg = "";
     const next = kind === "open" ? "open" : "core";
     /* 点标签 = 明确要这一路：撤销过的在这里重新启用（按建栏时记下的栏号，
        不新占一格）。必须放在下面那句早退**之前** —— 撤销后用户点的往往
@@ -944,11 +1273,10 @@ function buildPanel(node) {
          否则「栏在、行没了」会被去重键挡住，一直不补。 */
       lineFixKey = "";
       writeState(node, st);
-      if (next === st.cur) { tgtShown = ""; repairOpenLine(next); paint(); return; }
     }
     repairOpenLine(next);
+    if (next === st.cur) syncTarget();
     if (next === st.cur) return;
-    openFailed = false;          // 重新点标签 = 再给一次机会
     tg().frame = st.frame;
     st.cur = next;
     const g = tg();
@@ -963,12 +1291,17 @@ function buildPanel(node) {
 
   function paint() {
     const has = !!st.video && st.total > 1;
-    const g = tg();
-    el.tabs.forEach((b) => b.classList.toggle("on", b.dataset.t === st.cur));
+    el.tabs.forEach((b) => {
+      const k = b.dataset.t;
+      b.classList.toggle("on", k === st.cur);
+      b.classList.toggle("has-rep", !!st.tg[k]?.replaced);
+    });
     el.meta.textContent = has
       ? `${shortName(st.video)} · ${st.total} 帧 · ${st.fps % 1 ? st.fps.toFixed(2) : st.fps.toFixed(0)}fps`
       : "等待取片…";
+    el.meta.classList.toggle("has-video", has);
     el.navs.forEach((b) => { b.disabled = !has; });
+    el.steps.forEach((b) => { b.disabled = !has; });
     el.tail.disabled = !has;
     el.pick.disabled = busy;
 
@@ -983,7 +1316,13 @@ function buildPanel(node) {
       el.srcCap.textContent = "取片后显示所选帧";
     }
 
-    /* 右卡目标状态决定圆按钮能不能按 */
+    paintAction();
+    paintTimeline();
+  }
+
+  function paintAction() {
+    const has = !!st.video && st.total > 1;
+    const g = tg();
     const targetOk = paintTarget();
 
     /* 圆按钮：→ 替换 / ↩ 还原。已替换时不再要求"取过片"——还原跟源片无关，
@@ -1004,8 +1343,12 @@ function buildPanel(node) {
       renderMsg("处理中…", "");
     } else if (noteMsg) {
       renderMsg(noteMsg, "ok");
+    } else if (g.replaced && (!targetMatches || tgtWired || tgtNoLine)) {
+      renderMsg((tgtWired ? "端口会覆盖替换图" : el.tgtCap.textContent || "当前栏与替换记录不一致") +
+        `，可点 ↩ 还原第 ${g.index} 栏`, "err");
     } else if (g.replaced) {
-      renderMsg(`已替换第 ${g.index} 栏${g.alias ? "（" + g.alias + "）" : ""} → 第 ${g.frame} 帧，再点圆按钮还原`, "ok");
+      const frame = g.appliedFrame == null ? "" : ` → 第 ${g.appliedFrame} 帧`;
+      renderMsg(`已替换第 ${g.index} 栏${g.alias ? "（" + g.alias + "）" : ""}${frame}，再点圆按钮还原`, "ok");
     } else if (!targetOk) {
       renderMsg(el.tgtCap.textContent || "目标栏位不可替换", "err");
     } else if (!has) {
@@ -1018,6 +1361,9 @@ function buildPanel(node) {
       renderMsg(`左选源帧（默认尾帧），点 → 替换 ${el.tgt.textContent}`, "");
     }
 
+  }
+
+  function paintTimeline(opts) {
     const L = layout();
     if (!L) {
       el.play.style.display = "none";
@@ -1026,9 +1372,10 @@ function buildPanel(node) {
       paintZoom();
       return;
     }
-    ensureStrip(L);
+    ensureStrip(L, opts);
     paintPlay(L);
     paintZoom();
+    if (opts?.timelineOnly) return;
     if (st.frame >= 0) {
       if (drag && drag.mode === "scrub") {
         if (!showStripFrame(st.frame)) showFrame(st.frame, false);
@@ -1063,9 +1410,12 @@ function buildPanel(node) {
     tg().frame = f;      // 这一路选的帧跟着走：切走再切回来还是这一帧
     /* 拖动中只改内存，不写 widget：写 widget 会触发官方的 graph._version++ →
        changeTracker.checkState() 把整张工作流 clone(serialize()) 一遍做变更比对，
-       拖动时每帧一次就是 CPU 大头（内存也跟着抖）。松手由 endDrag 统一落盘 ——
-       真正需要存进工作流的就是松手那一次。 */
-    if (!drag) writeState(node, st);
+       拖动时每帧一次就是 CPU 大头（内存也跟着抖）。松手由 endDrag 统一落盘；
+       键盘/按钮连续微调走 350ms 防抖落盘，长按不掉帧。 */
+    if (!drag) {
+      if (opts?.deferWrite) scheduleWriteState();
+      else flushWriteState();
+    }
     if (before) follow(f, before);
     const L = layout();
     if (L) {
@@ -1094,7 +1444,8 @@ function buildPanel(node) {
 
   /* ---------- 缩放 ---------- */
 
-  /* 以指针下的那一帧为锚缩放：滚一下，正在看的画面不会跑掉 */
+  /* 以指针下的那一帧为锚缩放：滚一下，正在看的画面不会跑掉。
+     仅重绘时间轴并防抖拉胶片条，不扫描文案台/不重绘目标卡。 */
   function zoomAt(z, anchorX) {
     const L = layout();
     if (!L || st.total < 2) return;
@@ -1104,7 +1455,7 @@ function buildPanel(node) {
     const m = metrics(zoom, winStart);
     if (!m) return;
     winStart = clamp(fAt - x / m.ppf, 0, m.maxStart);
-    paint();
+    paintTimeline({ debounce: true, timelineOnly: true });
   }
 
   el.view.addEventListener("wheel", (e) => {
@@ -1115,14 +1466,14 @@ function buildPanel(node) {
   }, { passive: false });
 
   el.view.addEventListener("dblclick", () => {
-    zoom = 1; winStart = 0; paint();
+    zoom = 1; winStart = 0; paintTimeline({ timelineOnly: true });
   });
 
-  /* 面板盖在画布上会把滚轮吃掉：除时间轴之外，滚轮转发给画布，
-     否则鼠标停在面板上就缩不了工作流。只转 wheel。 */
+  /* 面板盖在画布上会把滚轮吃掉：除时间轴与成片下拉列表之外，滚轮转发给画布，
+     否则鼠标停在面板上就缩不了工作流；停在 .bz-pick 里则允许列表自己滚动。 */
   const graphCanvas = () => app.canvas?.canvas || document.querySelector("canvas#graph-canvas");
   root.addEventListener("wheel", (e) => {
-    if (e.target.closest(".bz-view")) return;
+    if (e.target.closest(".bz-view, .bz-pick")) return;
     const cv = graphCanvas();
     if (!cv) return;
     e.preventDefault();
@@ -1160,7 +1511,7 @@ function buildPanel(node) {
     }
     if (drag.mode === "pan") {
       winStart = drag.start - (ptrX(e) - drag.x) / L.ppf;
-      paint();
+      paintTimeline({ debounce: true, timelineOnly: true });
       return;
     }
     setFrame(xToFrame(ptrX(e), L), { bub: true });
@@ -1168,22 +1519,25 @@ function buildPanel(node) {
 
   function endDrag() {
     if (!drag) return;
+    const mode = drag.mode;
     drag = null;
     el.view.classList.remove("bz-panning", "bz-live");
     hideBub();
     hideStripFrame();
-    writeState(node, st);   // 拖动期间攒着的状态，松手这一次落进工作流
-    paint();          // 松手补一张清晰的大图
+    flushWriteState(); // 拖动期间攒着的状态，松手这一次落进工作流
+    if (mode === "pan") paintTimeline({ timelineOnly: true });
+    else paint();      // 松手补一张清晰的大图
   }
   el.view.addEventListener("pointerup", endDrag);
   el.view.addEventListener("pointercancel", endDrag);
   el.view.addEventListener("pointerleave", () => { if (!drag) hideBub(); });
 
-  /* 键盘微调：← → 走 1 帧，Shift 走 10 帧 */
+  /* 键盘微调：← → 走 1 帧，Shift 走 10 帧（防抖落盘，长按不触发全图序列化） */
   el.view.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     if (!st.video || st.total < 2) return;
-    setFrame(st.frame + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 1), { bub: true });
+    setFrame(st.frame + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 1),
+             { bub: true, deferWrite: true });
     e.preventDefault();
     e.stopPropagation();
   });
@@ -1191,7 +1545,10 @@ function buildPanel(node) {
   /* ---------- 按钮 ---------- */
 
   el.navs.forEach((b) => {
-    b.onclick = () => setFrame(st.frame + Number(b.dataset.d), { bub: true });
+    b.onclick = () => setFrame(st.frame + Number(b.dataset.d), { bub: true, deferWrite: true });
+  });
+  el.steps.forEach((b) => {
+    b.onclick = () => setFrame(st.frame + Number(b.dataset.step), { bub: true, deferWrite: true });
   });
   el.tail.onclick = () => setFrame(st.total - 1, { bub: true });
 
@@ -1236,6 +1593,102 @@ function buildPanel(node) {
     });
   }
 
+  const DROP_VIDEO_RE = /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
+
+  function isVideoFile(f) {
+    if (!f) return false;
+    return DROP_VIDEO_RE.test(f.name || "") || String(f.type || "").startsWith("video/");
+  }
+
+  /* 外部视频上传并自动载入时间轴：使用 XHR 获取真实上传百分比进度 */
+  async function uploadExternalVideo(file) {
+    if (busy) return;
+    if (!isVideoFile(file)) {
+      setMsg("仅支持拖入视频文件（MP4 / MOV / MKV / WEBM / AVI）", "err");
+      return;
+    }
+    let uploadedKey = "";
+    await withBusy(async () => {
+      try {
+        renderMsg(`正在导入外部视频 ${file.name}…`, "");
+        const url = typeof api.apiURL === "function" ? api.apiURL(`${API}/upload`) : `${API}/upload`;
+        const out = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", url);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+              renderMsg(`导入外部视频 ${file.name} (${pct}%)…`, "");
+            }
+          };
+          xhr.onload = () => {
+            let data = null;
+            try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+            if (xhr.status >= 200 && xhr.status < 300 && data?.video) resolve(data);
+            else reject(new Error(data?.error || `上传失败 (${xhr.status})`));
+          };
+          xhr.onerror = () => reject(new Error("网络异常，外部视频上传失败"));
+          const fd = new FormData();
+          fd.append("file", file, file.name || "external_video.mp4");
+          xhr.send(fd);
+        });
+        uploadedKey = out.video;
+      } catch (e) {
+        setMsg(String(e?.message || e), "err");
+      }
+    });
+    if (uploadedKey) {
+      await loadVideo(uploadedKey);
+    }
+  }
+
+  if (el.fileIn) {
+    el.fileIn.onchange = () => {
+      const f = el.fileIn.files?.[0];
+      el.fileIn.value = "";
+      if (f) uploadExternalVideo(f);
+    };
+  }
+
+  /* 面板级视频拖放拦截：阻止冒泡到 ComfyUI 画布，避免误触发画布「拖视频还原工作流」 */
+  let dropDepth = 0;
+  const hasFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+  const clearDropMask = () => { dropDepth = 0; if (el.dropMask) el.dropMask.hidden = true; };
+
+  root.addEventListener("dragenter", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dropDepth += 1;
+    if (el.dropMask) el.dropMask.hidden = false;
+  });
+  root.addEventListener("dragover", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    if (el.dropMask) el.dropMask.hidden = false;
+  });
+  root.addEventListener("dragleave", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dropDepth = Math.max(0, dropDepth - 1);
+    if (dropDepth === 0 && el.dropMask) el.dropMask.hidden = true;
+  });
+  root.addEventListener("drop", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearDropMask();
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    const vid = files.find(isVideoFile) || files[0];
+    uploadExternalVideo(vid);
+  });
+  window.addEventListener("dragend", clearDropMask, { signal: editEvents.signal });
+  window.addEventListener("drop", clearDropMask, { signal: editEvents.signal });
+
   /* 列出 output 最近的成片让用户挑 —— 之前写死 limit=1，想用上上段的成片
      只能重新生成一次。后端本来支持到 50，白放着。 */
   async function openPick() {
@@ -1244,26 +1697,39 @@ function buildPanel(node) {
     try {
       const r = await api.fetchApi("/cglide/recent_outputs?limit=10&type=output");
       list = await r.json();
-    } catch (e) { setMsg(String(e?.message || e), "err"); return; }
-    if (!Array.isArray(list) || !list.length) {
-      setMsg("output 目录里还没有成片", "err");
-      return;
-    }
+    } catch (e) { setMsg(String(e?.message || e), "err"); list = []; }
     el.pickList.innerHTML = "";
-    for (const one of list) {
-      const video = one.subfolder ? `${one.subfolder}/${one.name}` : one.name;
-      const row = document.createElement("div");
-      row.className = "bz-pick-row" + (video === st.video ? " on" : "");
-      const nm = document.createElement("span");
-      nm.className = "bz-pick-nm";
-      nm.textContent = one.name;
-      nm.title = video;
-      const tm = document.createElement("span");
-      tm.className = "bz-pick-tm";
-      tm.textContent = relTime(one.mtime);
-      row.append(nm, tm);
-      row.onclick = () => { el.pickList.hidden = true; loadVideo(video); };
-      el.pickList.appendChild(row);
+
+    const localBtn = document.createElement("div");
+    localBtn.className = "bz-pick-local";
+    localBtn.innerHTML = "<span>📁 从电脑选择外部视频…</span><span>也可直接拖入面板</span>";
+    localBtn.onclick = () => {
+      el.pickList.hidden = true;
+      el.fileIn?.click();
+    };
+    el.pickList.appendChild(localBtn);
+
+    if (Array.isArray(list) && list.length) {
+      for (const one of list) {
+        const video = one.subfolder ? `${one.subfolder}/${one.name}` : one.name;
+        const row = document.createElement("div");
+        row.className = "bz-pick-row" + (video === st.video ? " on" : "");
+        const nm = document.createElement("span");
+        nm.className = "bz-pick-nm";
+        nm.textContent = one.name;
+        nm.title = video;
+        const tm = document.createElement("span");
+        tm.className = "bz-pick-tm";
+        tm.textContent = relTime(one.mtime);
+        row.append(nm, tm);
+        row.onclick = () => { el.pickList.hidden = true; loadVideo(video); };
+        el.pickList.appendChild(row);
+      }
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "bz-pick-empty";
+      empty.textContent = "output 目录暂无成片，可点上方导入或直接拖入视频";
+      el.pickList.appendChild(empty);
     }
     el.pickList.hidden = false;
   }
@@ -1287,12 +1753,14 @@ function buildPanel(node) {
   }
 
   el.mid.onclick = () => {
+    if (ignoreMidClick) { ignoreMidClick = false; return; }
     if (busy) return;
+    noteMsg = errMsg = "";
     const g = tg();
     if (g.replaced) { withBusy(async () => restore()); return; }
     withBusy(async () => {
       repairOpenLine(st.cur);
-      const t = targetState(st.cur);
+      let t = targetState(st.cur);
       if (t.err) { setMsg(t.err, "err"); return; }
       /* 已撤销：idle 分支没有 index，放过去就是「第 undefined 栏」那种报错。
          按钮此时是禁用的，这条只作兜底。 */
@@ -1317,6 +1785,9 @@ function buildPanel(node) {
       g.segWrite = t.data?.cur || "";
       g.segName = (t.core.current === false ? "" : (t.core.name || "")) || g.segWrite;
 
+      const previous = t.slot.file || "";
+      const frame = st.frame;
+      const kind = st.cur;
       let out;
       try {
         const r = await api.fetchApi(`${API}/grab`, {
@@ -1327,7 +1798,16 @@ function buildPanel(node) {
         });
         out = await r.json();
       } catch (e) { setMsg(String(e?.message || e), "err"); return; }
-      if (!out || out.error) { setMsg(out?.error || "取帧失败", "err"); return; }
+      if (!out?.file || out.error) { setMsg(out?.error || "取帧失败", "err"); return; }
+      refreshImagePreview(t.rw.rack, out.file);
+      const live = targetState(kind);
+      if (st.cur !== kind || tg() !== g || live.rw?.rack !== t.rw.rack ||
+          live.core?.index !== g.index || live.core?.segKey !== t.core.segKey ||
+          (live.data?.cur || "") !== g.segWrite || !live.slot || (live.slot.file || "") !== previous ||
+          (t.rw.g && live.slot !== t.slot)) {
+        setMsg("取帧期间目标段或图片栏已变化，未提交替换，请核对后重试", "err"); return;
+      }
+      t = live;
 
       /* 空栏位照写：hadOrig=false 让还原时把 file 清回空，而不是当"记录丢了" */
       g.origFile = t.slot.file || "";
@@ -1343,15 +1823,21 @@ function buildPanel(node) {
       try { app.graph?.setDirtyCanvas?.(true, true); } catch (_) {}
 
       g.file = out.file;
+      g.project = t.core.name || "";
+      g.deskKey = t.core.current === false ? g.segWrite : t.core.segKey;
+      boundURLs.set(g, imagePreviewURL(t.rw.rack, g.file, THUMB_SIZE));
+      g.appliedFrame = frame;
       g.replaced = true;
       errMsg = "";
       writeState(node, st);
       tgtShown = "";
       paintTarget();
       flashTarget();
-      if (wired) flashNote("已替换，但这栏接了端口 —— 同步后会被覆盖，拆线才生效");
+      if (g.segWrite && t.rw.g?.saveSegRack && !t.rw.g.saveSegRack(g.segWrite)) {
+        setMsg("架面已更新，但未排入保存，刷新或切段后可能变回", "err");
+      }
       console.log("[H3 参照图替换] %s 路 第 %d 栏（%s）→ %s（第 %d 帧）",
-                  st.cur, g.index, g.alias || "无别名", out.file, st.frame);
+                  st.cur, g.index, g.alias || "无别名", out.file, frame);
     });
   };
 
@@ -1370,7 +1856,7 @@ function buildPanel(node) {
     const slot = r.data?.slots?.images?.[i];
     const segKey = g.segWrite || r.cur;
     const segSlot = segKey ? r.data?.segs?.[segKey]?.slots?.images?.[i] : null;
-    if (!slot && !segSlot) {
+    if ((!slot && !segSlot) || (segKey && r.cur && segKey !== r.cur && !segSlot)) {
       setMsg(`第 ${g.index} 栏已不存在，还原不了`, "err");
       return;
     }
@@ -1393,6 +1879,15 @@ function buildPanel(node) {
       setMsg(`第 ${g.index} 栏在「${g.segName || segKey || "当前段"}」里找不到，还原不了`, "err");
       return;
     }
+    if (!dst.wired && !ownsImage(g, r.rw.rack, dst)) {
+      releaseRecord(g);
+      writeState(node, st);
+      flashNote("原栏图片已变更，保留当前图片并解除旧替换");
+      return;
+    }
+    const collision = st.cur === "open" && hadOrig && g.file === dst.file &&
+      imageUsage(segKey, r.data.slots).has(i);
+    refreshImagePreview(r.rw.rack, orig);
     dst.file = orig;
     if (dst.wired) dst.manualFile = orig;   // 拆线后别再冒出换之前那张图
 
@@ -1406,23 +1901,19 @@ function buildPanel(node) {
     if (!same) { try { saved = r.rw.g?.saveSegRack?.(segKey) === true; } catch (_) { saved = false; } }
     else if (r.cur) { try { saved = r.rw.g?.saveSegRack?.(r.cur) === true; } catch (_) { saved = false; } }
 
-    /* 开场构图这一路的文案行是本节点自己插的：那一栏还原成空之后，这行就成了
-       指向空槽的假声明（提示词说有参考图，模型实际拿到空）——必须一起撤掉。
-       只撤 open 路、且那一栏原本就是空的（hadOrig=false，这栏是本节点建的）；
-       原来真有图的（hadOrig=true）保留该行：那行声明的是一张真图。
-       revoked 交给 targetState 挡住「没行就自动建栏」的自我修复。 */
+    /* 还原成空栏或旧档把角色图误用作开场时，只撤对应编号的开场声明。
+       其他原本有图的开场栏保留文案。 */
     let revokedLine = false;
-    if (st.cur === "open" && !hadOrig) {
+    if ((st.cur === "open" && !hadOrig) || collision) {
       const desk = findNode(DESK_ID);
       const dw = desk?.widgets?.find((x) => x.name === "desk_data");
       const segText = (seg) => {
         try { return String((JSON.parse(dw?.value || "{}").segs || {})[seg] || ""); }
         catch (_) { return ""; }
       };
-      /* 行在哪个段就以哪个段为准：替换写进的是 segWrite，但用户可能已经把
-         文案台切到别的段 —— 两个都试，删成的那个算数。 */
-      const cands = [segKey, readCoreFrame("open")?.segKey].filter(Boolean);
-      const hit = cands.find((seg) => removeOpenLine(segText(seg)) !== null);
+      /* 切走后不能误删另一段恰好同号的开场声明。 */
+      const key = segKey || readCoreFrame("open")?.segKey;
+      const hit = key && coreRef(segText(key), OPEN_HINTS, true)?.index === g.index ? key : "";
       if (hit) revokedLine = writeDeskSeg(hit, removeOpenLine(segText(hit)));
       /* 有行却删不掉（文案台写不进去）就不标 revoked：否则面板说「已撤销」、
          文案台里那行还在，两处说法打架。本来就没有行 = 撤销是干净的空状态。 */
@@ -1441,11 +1932,7 @@ function buildPanel(node) {
 
     const where = same ? `第 ${g.index} 栏`
       : `「${g.segName || segKey || "原段"}」第 ${g.index} 栏`;
-    g.replaced = false;
-    g.origFile = "";
-    g.hadOrig = false;
-    g.segWrite = "";
-    g.segName = "";
+    releaseRecord(g);
     errMsg = "";
     writeState(node, st);
     tgtShown = "";
@@ -1516,19 +2003,24 @@ function buildPanel(node) {
   };
 
   let raf = 0;
+  let lastRootW = 0;
   const ro = new ResizeObserver(() => {
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
+      const rw = root.clientWidth;
+      if (rw > 0) root.classList.toggle("is-narrow", rw < NARROW_W);
+      const wChanged = rw > 0 && Math.abs(rw - lastRootW) > 1;
+      lastRootW = rw;
       measure();
       const L = layout();
       if (buf && L && buf.cellW !== L.cellW) buf = null;
-      if (L) { ensureStrip(L); paintPlay(L); paintZoom(); }
-      // 宽度/内容变化后让官方重新分摊高度（v2 不发 onResize 的路径也要走）。
-      // 这里不做全量重绘：重绘会让 Vue 重排 DOM 容器 → 再次触发 ResizeObserver，
-      // 无条件重绘会变成刷屏循环，搓帧直接卡住（源帧窗口没有实时预览）。
-      node.onResize?.(node.size);
-      fit();
+      if (L) { ensureStrip(L, { debounce: wChanged }); paintPlay(L); paintZoom(); }
+      if (wChanged) {
+        // 宽度变化后让官方重新分摊高度（v2 不发 onResize 的路径也要走）
+        node.onResize?.(node.size);
+        fit();
+      }
     });
   });
   ro.observe(el.view);
@@ -1536,20 +2028,28 @@ function buildPanel(node) {
 
   const prevRemoved = node.onRemoved;
   node.onRemoved = function () {
+    editEvents.abort();
+    offCast();
     offRack();
+    offDesk();
     ro.disconnect();
     cancelAnimationFrame(raf);
     clearTimeout(noteTimer);
+    clearTimeout(stripTimer);
+    clearTimeout(writeTimer);
     return prevRemoved?.apply(this, arguments);
   };
 
   function refresh() {
+    editing = null;
     st = readState(node);
+    applyTheme(node.properties?.bztTheme === "dark");
     buf = null;
     tgtShown = "";
     errMsg = "";
     noteMsg = "";
     clearTimeout(noteTimer);
+    clearTimeout(stripTimer);
     hideStripFrame();
     el.pic.hidden = true;
     paint();
@@ -1650,12 +2150,40 @@ app.registerExtension({
       setTimeout(hideStrayWrappers, 250);
       this._bztTidy = hideStrayWrappers;
 
-      // 初值只给接近的固定高度，随后由 fit() 按「内容自然高 − 可见高」的差值收敛
-      const w0 = Math.max(this.size?.[0] || 0, MIN_WIDTH);
-      this.setSize?.([w0, 300]);
+      // 宽度真值双写 + onResize 单一写入口守护（防 Alt 复制 / Vue 默认布局压窄宽度）
+      const savedW = Number(this.properties?.bztW || 0);
+      const w0 = Math.max(savedW || this.size?.[0] || DEFAULT_WIDTH, MIN_WIDTH);
+      this.properties = this.properties || {};
+      if (!savedW) this.properties.bztW = w0;
+      this.setSize?.([w0, 360]);
       this.setDirtyCanvas?.(true, true);
       this._bztFit = panel.fit;
       requestAnimationFrame(() => panel.fit(true));
+      return r;
+    };
+
+    const onResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function (size) {
+      const r = onResize?.apply(this, arguments);
+      if (this._bz_fixingW || !size) return r;
+      const curW = Number(size[0] || 0);
+      if (app.canvas?.resizing_node === this) {
+        if (curW >= MIN_WIDTH) {
+          this.properties = this.properties || {};
+          this.properties.bztW = Math.round(curW);
+        }
+      } else {
+        const wantW = Math.max(Number(this.properties?.bztW || 0) || DEFAULT_WIDTH, MIN_WIDTH);
+        if (curW > 0 && Math.abs(curW - wantW) > 2) {
+          this._bz_fixingW = true;
+          try {
+            this.setSize?.([wantW, size[1]]);
+            this.setDirtyCanvas?.(true, true);
+          } finally {
+            this._bz_fixingW = false;
+          }
+        }
+      }
       return r;
     };
 
@@ -1668,6 +2196,12 @@ app.registerExtension({
         if (!this.properties?.bzt && Array.isArray(saved) && saved[0]) {
           try { this.properties = { ...(this.properties || {}), bzt: JSON.parse(saved[0]) }; }
           catch (_) { /* 同上 */ }
+        }
+        const savedW = Number(this.properties?.bztW || 0);
+        if (savedW >= MIN_WIDTH && this.size && Math.abs(this.size[0] - savedW) > 2) {
+          this._bz_fixingW = true;
+          try { this.setSize?.([savedW, this.size[1]]); }
+          finally { this._bz_fixingW = false; }
         }
         requestAnimationFrame(() => {
           hideState(this);

@@ -128,16 +128,19 @@ export async function getProject(name) {
   }
 }
 
-/** 媒体架段槽位落库。rack = {slots,fps,audio_out}（某一段的快照）。 */
-export function saveRack(name, cid, rack) {
+/** 媒体架段槽位落库。rack = {slots,fps,audio_out}（某一段的快照）。
+ *  opts.allowEmpty=true 仅在用户主动清空/删光槽位时传入，非主动清空的空包会被后端拒绝。 */
+export function saveRack(name, cid, rack, opts) {
   if (!name || !cid || !rack) return Promise.resolve(null);
-  return postJSON("/cglide/store/rack", {
+  const body = {
     name,
     cid: String(cid),
     slots: rack.slots || { images: [], videos: [], audios: [] },
     fps: rack.fps || 0,
     audio_out: rack.audio_out || 0,
-  }).catch((e) => {
+  };
+  if (opts && opts.allowEmpty) body.allow_empty = 1;
+  return postJSON("/cglide/store/rack", body).catch((e) => {
     if (e && (e.status === 404 || e.status === 405)) return null;   // 已弹横幅，不刷屏
     console.warn("[状态库] rack 落库失败", name, cid, e);
     return null;
@@ -311,6 +314,10 @@ const hydrateInflight = new WeakMap();
 
 /* project 结果短缓存（hydrate 与自愈轮询共用，避免重复请求）。 */
 let projCache = { name: "", at: 0, data: null };
+/** 清空跨标签页短缓存：切换 ComfyUI 工作流标签页或新建工程时调用，防旧页缓存串入新页。 */
+export function clearProjectCache() {
+  projCache = { name: "", at: 0, data: null };
+}
 /* 同片名在途请求复用：原来 getProject 一旦挂起，缓存不更新、3s 后又发一个，
    几分钟堆积上百个 inflight、耗尽连接。pending 期间一律等同一个 Promise。 */
 const projInflight = new Map();
@@ -375,6 +382,7 @@ async function _hydrateFromStore(castNode, force) {
 
     /* 1) 库内段数据覆盖工作流内存快照（state / rack 都以库为权威）。
           只覆盖工作流里已有的段，不凭空造段（段列表以工作流 / 登记为准）。 */
+    if (data.project_uid) proj.uid = String(data.project_uid);
     const rackByCid = data.racks || {};
     (data.clips || []).forEach((clip) => {
       if (!clip || !clip.id) return;
@@ -480,6 +488,7 @@ async function applyProjectBundle(castNode, name, data, opts) {
   const racks = data.racks || {};
   /* 重建工程。 */
   p.name = name;
+  if (data.project_uid) p.uid = String(data.project_uid);
   p.shots = clips.map((c) => {
     if (!c || !c.id) return null;
     const st = c.state && typeof c.state === "object"
@@ -520,46 +529,12 @@ async function applyProjectBundle(castNode, name, data, opts) {
   const rn = await waitRack(castNode, waitMs);
   if (rn) hydrateRackNode(rn, racks, data.current || "");
 
-  /* 文案台：历史工程的词有两套存法，这里统一归一成一份完整 desk 再灌：
-       ① 新档：desk.segs / segment_bindings.desk_text；
-       ② 老档（批量生成的片子）：词只在 clips[].prompt_seg（shots.meta_json），
-          desk 档可能压根不存在，或 segs 是空串。20261123 现场：192 个 DB
-          工程里 127 个没有 desk 档，scan 到的 014_扶颦 虽然 desk 档在、
-          segs 却是空串而 prompt_seg 有 1523 字。原来这里对①之外的两种都
-          是 no-op / 灌空包，紧接着 broadcastSeg("project") 又因 gen 变化被
-          判成「新建整片」整份清空 —— 表现就是切到历史工程文案台一片空白，
-          或还挂着上一部片子的词。
-     归档优先，空串与缺失才用 prompt_seg 兜底；prompt_global 同理兜 global。
-     waitDesk 用上游新口径：由 castNode 的 prompt_text 接线决定找哪台文案台，
-     没接线就不灌（此时文案走导演台面板，本来就没有外接文案台）。 */
+  /* 文案台：有档案就灌回；目标工程尚无文案记录时一律灌空包归零，
+     禁止传 null 导致旧工程 global/segs 留在内存并被后续 project_switch 洗白。 */
   const dn = await waitDesk(castNode, waitMs);
   if (dn) {
-    const legacySegs = {};
-    clips.forEach((c) => {
-      if (!c || !c.id) return;
-      const t = c.prompt_seg || (c.state && c.state.prompt_seg);
-      if (typeof t === "string" && t) legacySegs[String(c.id)] = t;
-    });
-    const archived = (data.desk && typeof data.desk === "object") ? data.desk : {};
-    const segs = Object.assign({}, legacySegs, archived.segs || {});
-    Object.keys(legacySegs).forEach((cid) => {
-      if (!segs[cid]) segs[cid] = legacySegs[cid];
-    });
-    const curShot = p.shots[p.idx] || {};
-    const desk = Object.assign({}, archived, {
-      chain: {
-        name: name,
-        clip: String(curShot.clip || data.current || ""),
-        shot: String(curShot.id || ""),
-      },
-      global: archived.global || String(data.prompt_global || ""),
-      segs: segs,
-      alias: archived.alias === true,
-    });
-    /* 标记「没有 desk 档案、这份是兜底」：文案台据此沿用当前个人预设短语，
-       免得切到老工程后连预设胶囊整排消失。 */
-    if (!data.desk) desk._emptyFallback = true;
-    hydrateDeskNode(dn, desk);
+    const emptyDesk = { chain: {}, global: "", segs: {}, alias: false, presets: [] };
+    hydrateDeskNode(dn, data.desk || emptyDesk);
   }
 
   /* 音轨：与 racks / desk 同一次整包、同一个库，直接灌给音频轴。
@@ -617,14 +592,51 @@ export async function switchToProject(castNode, name) {
   const oldName = p.name || "";
   if (oldName === name) return;
 
-  /* 1) 当前段收口（面板 state + 媒体架快照写回 shot）。 */
+  /* 1) 当前段收口（面板 state + 媒体架快照写回 shot）。
+        若当前段尚未签发真 clip_（新工程刚摆图还未点过生成），先自动登记真段号并
+        迁移媒体架/文案台临时记忆，再冲刷全部在途写 —— 杜绝切去历史工程后新工程素材被清空。 */
   try { ui.stash && ui.stash(); } catch (_) {}
+  try {
+    const curShot = (p.idx >= 0 && p.shots[p.idx]) ? p.shots[p.idx] : p.shots[0];
+    if (curShot && !curShot.clip && typeof ui.registerShot === "function") {
+      const rnNow = rackNodeOf(castNode);
+      const dnNow = deskNodeOf(castNode);
+      const hasRackContent = !!(rnNow && rnNow.gmr && rnNow.gmr.st && rackHasFile(rnNow.gmr.st));
+      const hasDeskContent = !!(dnNow && dnNow.deskUI && typeof dnNow.deskUI.snapshot === "function"
+        && (dnNow.deskUI.snapshot().global || Object.values(dnNow.deskUI.snapshot().segs || {}).some(Boolean)));
+      if (hasRackContent || hasDeskContent) {
+        const oldTmp = curShot.id ? String(curShot.id) : "";
+        await ui.registerShot(curShot);
+        if (curShot.clip) {
+          if (rnNow && rnNow.gmr) {
+            if (oldTmp && typeof rnNow.gmr.claimSegRack === "function") {
+              try { rnNow.gmr.claimSegRack(oldTmp, curShot.clip); } catch (_) {}
+              try { rnNow.gmr.claimSegRack("__new__" + oldTmp, curShot.clip); } catch (_) {}
+            }
+            if (typeof rnNow.gmr.saveSegRack === "function") {
+              try { rnNow.gmr.saveSegRack(curShot.clip); } catch (_) {}
+            }
+          }
+          if (dnNow && dnNow.deskUI && oldTmp && typeof dnNow.deskUI.claimSeg === "function") {
+            try { dnNow.deskUI.claimSeg("__new__" + oldTmp, curShot.clip); } catch (_) {}
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  if (oldName) {
+    try { await projectStore.flushWrites(oldName); } catch (_) {}
+  }
 
-  /* 2) 拉目标工程整包。 */
-  const data = await fetchBundle(name);
-
-  /* 3)~6) 重建：段列表 / 媒体架 / 文案台 / 面板 / 广播 / 监视器（共用实现）。 */
-  const rebuilt = await applyProjectBundle(castNode, name, data);
+  /* 2)~6) 拉包与重建全程持有切工程守卫，避免异步拉包窗口内任何节点回写串库。 */
+  beginProjectSwitch();
+  let data, rebuilt;
+  try {
+    data = await fetchBundle(name);
+    rebuilt = await applyProjectBundle(castNode, name, data);
+  } finally {
+    endProjectSwitch();
+  }
 
   const note = data.backend === "json"
     ? "（老工程：媒体架/文案台当时没归档，只恢复了导演台参数）"

@@ -213,19 +213,49 @@ def _encode_clip_cached(clip, prompt_str, *, ref_items=None, images=None, log=No
     return cond
 
 
-def _ensure_imported_cont_archive(clip_meta, dest_path, ref_w, ref_h, vae, audio_vae, ledger, log):
+def _make_silence_audio_latent(audio_vae, want_a, log=None):
+    """生成 want_a 格真静音音频潜空间（禁止直接用 torch.zeros，零 latent 解码是持续「滴」声底噪）。"""
+    want_a = max(1, int(want_a))
+    sil = _audio_io.silence_audio_latent(audio_vae, log=log) if audio_vae is not None else None
+    if sil is not None and int(sil.shape[-1]) > 0:
+        sil = sil.detach().to("cpu", dtype=torch.float32)
+        reps = (want_a + int(sil.shape[-1]) - 1) // int(sil.shape[-1])
+        dims = [1] * sil.ndim
+        dims[-1] = reps
+        return sil.repeat(*dims)[..., :want_a].contiguous()
+    return torch.zeros((1, 32, 2, want_a), dtype=torch.float32)
+
+
+def _resolve_imported_encode_source(clip_meta, fallback_film=""):
+    """为导入视频选择潜空间编码母本：优先直读完整无损母本 import_src，缺失时回退代理成片。
+    返回 (source_path, use_trim_in)，仅直读 import_src 时需要按 trim_in_frames 偏移入点。
+    """
+    src = str((clip_meta or {}).get("import_src") or "")
+    if src and os.path.isfile(src):
+        return src, True
+    fb = str(fallback_film or (clip_meta or {}).get("film") or "")
+    if fb and os.path.isfile(fb):
+        return fb, False
+    return "", False
+
+
+def _ensure_imported_cont_archive(clip_meta, dest_path, ref_w, ref_h, vae, audio_vae, ledger, log,
+                                  film_path_override=None, log_prefix="「整片潜空间」口"):
     """为缺少 .cont.safetensors 的导入视频段（或仅有成片 .mp4 的段）现场 VAE 编码并落盘缓存。"""
     if vae is None:
         return False
-    film_path = str(clip_meta.get("film") or "")
-    if not film_path or not os.path.isfile(film_path):
+    film_path, use_trim_in = _resolve_imported_encode_source(clip_meta, film_path_override)
+    if not film_path:
         return False
     cid = str(clip_meta.get("id") or "")
+    fps = float(clip_meta.get("fps") or FPS or 24.0)
+    trim_in = max(0, int(clip_meta.get("trim_in_frames") or 0)) if use_trim_in else 0
+    start_sec = float(trim_in) / fps
     want_frames = max(22, int(clip_meta.get("frames") or 107))
     try:
-        frames = _load_video_frames(film_path, 0.0, None, want_frames + 17)
+        frames = _load_video_frames(film_path, start_sec, None, want_frames + 17)
     except Exception as exc:
-        log("【输出】「整片潜空间」口：读取段 %s 视频失败（%s）。" % (cid, exc))
+        log("【输出】%s：读取段 %s 视频失败（%s）。" % (log_prefix, cid, exc))
         return False
     if frames is None or int(frames.shape[0]) < 5:
         return False
@@ -242,8 +272,9 @@ def _ensure_imported_cont_archive(clip_meta, dest_path, ref_w, ref_h, vae, audio
     if int(frames.shape[2]) != enc_w or int(frames.shape[1]) != enc_h:
         frames = _resize(frames, enc_w, enc_h, "center")
 
-    log("【输出】「整片潜空间」口：段 %s 无潜空间档（如外部导入视频），正在用 VAE 现编并缓存（%d 帧，%dx%d）…"
-        % (cid, n, enc_w, enc_h))
+    log("【输出】%s：段 %s 直读导入%s %s（起点 %.2fs），正在用 VAE 现编潜空间并缓存（%d 帧 ≈ %.2f 秒，%dx%d）…"
+        % (log_prefix, cid, "母本" if use_trim_in else "成片", os.path.basename(film_path),
+           start_sec, n, float(n) / fps, enc_w, enc_h))
     v_lat = vae.encode(frames).detach().to("cpu", dtype=torch.float32).contiguous()
     tensors = {"video": v_lat}
 
@@ -251,8 +282,9 @@ def _ensure_imported_cont_archive(clip_meta, dest_path, ref_w, ref_h, vae, audio
         want_a = int(ledger.audio_latent_t(n))
         vae_sr = int(getattr(audio_vae, "audio_sample_rate", 32000) or 32000)
         wav = None
+        end_sec = start_sec + float(n) / fps
         try:
-            aud = _load_audio(film_path, 0.0, float(n) / 24.0)
+            aud = _load_audio(film_path, start_sec, end_sec)
             if isinstance(aud, dict) and aud.get("waveform") is not None:
                 w0 = aud["waveform"]
                 sr0 = int(aud.get("sample_rate") or vae_sr)
@@ -266,25 +298,34 @@ def _ensure_imported_cont_archive(clip_meta, dest_path, ref_w, ref_h, vae, audio
                     w0 = w0[:, :2, :]
                 if int(w0.shape[-1]) > 0:
                     wav = w0
-        except Exception:
+        except Exception as exc:
+            log("【输出】%s：段 %s 读取导入原音失败（%s），将改用真静音潜空间。" % (log_prefix, cid, exc))
             wav = None
         if wav is None:
-            wav = torch.zeros((1, 2, max(800, int(round((float(n) / 24.0) * vae_sr)))), dtype=torch.float32)
-        try:
-            a_lat = audio_vae.encode({"waveform": wav, "sample_rate": vae_sr})
-            if isinstance(a_lat, dict):
-                a_lat = a_lat.get("samples")
-            a_lat = a_lat.detach().to("cpu", dtype=torch.float32)
-            cur_a = int(a_lat.shape[-1])
-            if cur_a > want_a:
-                a_lat = a_lat[..., :want_a]
-            elif cur_a < want_a:
-                pad = torch.zeros((*a_lat.shape[:-1], want_a - cur_a), dtype=a_lat.dtype)
-                a_lat = torch.cat([a_lat, pad], dim=-1)
-            tensors["audio"] = a_lat.contiguous()
-        except Exception as exc:
-            log("【输出】「整片潜空间」口：段 %s 音频现编失败（%s），改以静音潜空间补齐。" % (cid, exc))
-            tensors["audio"] = torch.zeros((1, 32, 2, want_a), dtype=torch.float32)
+            log("【输出】%s：段 %s 导入视频无音轨，已用真静音潜空间补齐（%d 格）。" % (log_prefix, cid, want_a))
+            tensors["audio"] = _make_silence_audio_latent(audio_vae, want_a, log=log)
+        else:
+            try:
+                a_lat, where = _audio_io.encode_audio_latent(
+                    audio_vae, wav, label="%s 导入音轨" % cid, log=log)
+                if isinstance(a_lat, dict):
+                    a_lat = a_lat.get("samples")
+                a_lat = a_lat.detach().to("cpu", dtype=torch.float32)
+                cur_a = int(a_lat.shape[-1])
+                if cur_a > want_a:
+                    a_lat = a_lat[..., :want_a]
+                elif cur_a < want_a:
+                    pad = _make_silence_audio_latent(audio_vae, want_a - cur_a, log=log)
+                    if pad.shape[:-1] == a_lat.shape[:-1]:
+                        a_lat = torch.cat([a_lat, pad.to(dtype=a_lat.dtype)], dim=-1)
+                    else:
+                        a_lat = torch.cat([a_lat, torch.zeros((*a_lat.shape[:-1], want_a - cur_a), dtype=a_lat.dtype)], dim=-1)
+                tensors["audio"] = a_lat.contiguous()
+                log("【输出】%s：段 %s 导入原音已现编（%s，%d 格 / %.2f 秒）。"
+                    % (log_prefix, cid, where, want_a, float(n) / fps))
+            except Exception as exc:
+                log("【输出】%s：段 %s 音频现编失败（%s），已改用真静音潜空间补齐。" % (log_prefix, cid, exc))
+                tensors["audio"] = _make_silence_audio_latent(audio_vae, want_a, log=log)
 
     from safetensors.torch import save_file
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
@@ -539,7 +580,28 @@ def _whole_film_latent(cfg, log, vae=None, audio_vae=None):
     return {"samples": out}
 
 
-def _read_stage_latent(name, cid, stage, log, *, take=0, face_batch=None, input_digest=""):
+def _imported_s1_sig(import_film, meta):
+    """计算导入视频现编 s1 潜空间的内容指纹（v2 绑定实际编码母本与裁切/画布参数）。"""
+    enc_src, _ = _resolve_imported_encode_source(meta, import_film)
+    src = enc_src or import_film
+    try:
+        st = os.stat(src)
+        fsize, fmtime = int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        fsize, fmtime = 0, 0
+    return "v2|%s|%d|%d|%d|%d|%d|%d" % (
+        os.path.abspath(src),
+        fsize,
+        fmtime,
+        int(meta.get("trim_in_frames") or 0),
+        int(meta.get("frames") or 0),
+        int(meta.get("width") or 0),
+        int(meta.get("height") or 0),
+    )
+
+
+def _read_stage_latent(name, cid, stage, log, *, take=0, face_batch=None, input_digest="",
+                       vae=None, audio_vae=None):
     """「本段一采/二采潜空间」读档口：按**固定阶段**取本段续拍档。
 
     与「整片潜空间」口的区别：只读本段、阶段写死（s1/s2），不跟时间轴当前
@@ -548,33 +610,68 @@ def _read_stage_latent(name, cid, stage, log, *, take=0, face_batch=None, input_
     档案 take_params 里真正记了该阶段且文件在盘上的那一版，不拿 current_take
     硬拼（一采/二采曾各开 take，硬拼会指向从没写过的文件）。
 
-    档案不存在返回 None＋中文日志点名：首次跑一采时档还没写、口也没接线，
-    硬报错会炸掉一采。下游真接上来却缺档时收到 None 自然报错，日志已点名根因。
+    导入态版本（external imported）读 s1 潜空间时：锚定该版本固定导入原片
+    （imported_take_film），按内容指纹用 VAE+AudioVAE 现编并缓存，单段与批量渲染
+    统一走此路径，绝不读取会被二采覆写的 meta['film']。
     """
     if not name or not cid:
         return None
     from .. import csglide_chain as chain
     label = "一采" if stage == "s1" else "二采"
-    if take:
-        meta = chain.load_clip(name, cid) or {}
-        record = (meta.get("take_params") or {}).get(str(take)) or {}
-        saved = (record.get("first_stage_signature") or {}).get("digest")
-        if not input_digest or input_digest != saved:
-            raise RuntimeError("段 %s 的一采档与提交时核对的输入不一致，请重新运行一采" % cid)
-    if face_batch:
-        from ..banzhang_h3mc_archive import facefix_archive_path
-        path = facefix_archive_path(name, cid, take, face_batch)
-    elif take:
-        path = chain.clip_cont(name, cid, take, stage)
+    meta = chain.load_clip(name, cid) or {}
+    eff_take = int(take or meta.get("current_take") or 0)
+    imp_film = (
+        chain.imported_take_film(name, cid, eff_take, meta=meta)
+        if (stage == "s1" and not face_batch and eff_take >= 1) else ""
+    )
+    if imp_film:
+        path = chain.clip_cont(name, cid, eff_take, "s1")
+        tp = dict(meta.get("take_params") or {})
+        trec = dict(tp.get(str(eff_take)) or {})
+        want_sig = _imported_s1_sig(imp_film, meta)
+        saved_sig = str(trec.get("imported_s1_sig") or "")
+        if os.path.isfile(path) and saved_sig == want_sig:
+            log("【输出】「本段一采潜空间」口：段 %s 命中导入视频潜空间缓存（take %d，%dx%d / %d 帧，跳过重编）"
+                % (cid, eff_take, int(meta.get("width") or 0), int(meta.get("height") or 0),
+                   int(meta.get("frames") or 0)))
+        else:
+            if vae is None:
+                raise RuntimeError("导演台未连接 VAE，无法将导入视频编码为二采潜空间，请连接 VAE 后重试")
+            from ..core import csglide_ledger as ledger
+            ok = _ensure_imported_cont_archive(
+                meta, path, meta.get("width"), meta.get("height"),
+                vae, audio_vae, ledger, log,
+                film_path_override=imp_film,
+                log_prefix="「本段一采潜空间」口",
+            )
+            if not ok or not os.path.isfile(path):
+                raise RuntimeError("段 %s 导入视频现编为二采潜空间失败，请检查导入视频文件是否完整" % cid)
+            trec["imported_s1_sig"] = want_sig
+            tp[str(eff_take)] = trec
+            try:
+                chain.update_clip(name, cid, {"take_params": tp})
+            except Exception as exc:
+                log("【输出】「本段一采潜空间」口：写入导入潜空间指纹失败（%s），不影响本次运行。" % exc)
     else:
-        path = chain.clip_cont_resolve(name, cid, stage)
-    if take and (not path or not os.path.isfile(path)):
-        raise RuntimeError("段 %s 的 take %d 缺少本次指定的%s潜空间" % (
-            cid, take, "修脸" if face_batch else label))
-    if not path:
-        log("【输出】「本段%s潜空间」口：段 %s 还没有%s续拍档 —— 先跑一轮%s写档。"
-            % (label, cid, label, label))
-        return None
+        if take:
+            record = (meta.get("take_params") or {}).get(str(take)) or {}
+            saved = (record.get("first_stage_signature") or {}).get("digest")
+            if not input_digest or input_digest != saved:
+                raise RuntimeError("段 %s 的一采档与提交时核对的输入不一致，请重新运行一采" % cid)
+        if face_batch:
+            from ..banzhang_h3mc_archive import facefix_archive_path
+            path = facefix_archive_path(name, cid, take, face_batch)
+        elif take:
+            path = chain.clip_cont(name, cid, take, stage)
+        else:
+            path = chain.clip_cont_resolve(name, cid, stage)
+        if take and (not path or not os.path.isfile(path)):
+            raise RuntimeError("段 %s 的 take %d 缺少本次指定的%s潜空间" % (
+                cid, take, "修脸" if face_batch else label))
+        if not path:
+            log("【输出】「本段%s潜空间」口：段 %s 还没有%s续拍档 —— 先跑一轮%s写档。"
+                % (label, cid, label, label))
+            return None
     try:
         from safetensors.torch import load_file
         data = load_file(path)
@@ -608,6 +705,12 @@ def _read_stage_film(name, cid, stage, log):
     from .. import csglide_chain as chain
     label = "一采" if stage == "s1" else ("二采" if stage == "s2" else "三采")
     path = chain.clip_film_resolve(name, cid, stage)
+    from_imported = False
+    if not path:
+        imp_film = chain.imported_take_film(name, cid)
+        if imp_film:
+            path = imp_film
+            from_imported = True
     if not path:
         log("【输出】「本段%s视频」口：段 %s 还没有%s成片 —— 先跑一轮%s出片。"
             % (label, cid, label, label))
@@ -617,8 +720,12 @@ def _read_stage_film(name, cid, stage, log):
         log("【输出】「本段%s视频」口：成片包 VIDEO 失败（%s）—— 可能缺 comfy_api VIDEO API。"
             % (label, path))
         return None
-    log("【输出】「本段%s视频」口：取段 %s 的%s成片 %s"
-        % (label, cid, label, os.path.basename(path)))
+    if from_imported:
+        log("【输出】「本段%s视频」口：段 %s 为外部导入版且尚未生成%s成片，直接以导入原片 %s 送入下游"
+            % (label, cid, label, os.path.basename(path)))
+    else:
+        log("【输出】「本段%s视频」口：取段 %s 的%s成片 %s"
+            % (label, cid, label, os.path.basename(path)))
     return film
 
 
@@ -688,26 +795,8 @@ MAX_AUDIOS = 3
 REF_FPS_MIN = 4
 REF_FPS_MAX = 24
 
-# 空输入时没有词会退化成不可控的废片；给一段中性运镜词，让默认出片可预期。
-DEFAULT_SHOT_LINE = """subject_definitions:
-博主像素小人：扁平像素风格男性小人，深色短发、黑框眼镜、胸前像素字"班长captain"名牌，动作逐格跳动。
-导演台海报格：亮色底上的巨型像素海报版面单元，每一拍硬切重组一次，大海报像素粗体字是画面第一主体。
-summary:
-[reference generation] 目标视频为10秒像素波普风MV卡点快闪：亮色高对比底上，整片视频是一张不断被重排的巨型像素海报，每一拍版式硬切重组、色块翻面、博主像素小人在海报格间逐格跳动，结尾所有元素定格拼成一张完整引流封面；10个镜头、共10秒。
-detailed_description:
-全片为亮色像素波普风：奶白、荧光柠檬黄、正红、电光蓝、荧光粉高对比限色，偏移硬阴影与半调网点表达明暗，粗黑轮廓勾边、无渐变无抗锯齿；无摄影机，全部由海报版面硬切重组驱动，逐格跳变配块状残影；满版与极端留白交替，每次硬切同时跳换底色。
-[Shot 1] 荧光柠檬黄底满版海报格A，博主像素小人居中站立，头顶巨型像素粗体"导演台"三字压场，粗黑轮廓与偏移硬阴影；小人逐格挥手，结束于居中满版构图。
-[Shot 2] At 00:00.900, the camera cuts to 硬切跳色至奶白底，版面重组：巨型字"ComfyUI"横贯画面上三分之一，下方一排像素方块图标逐格翻转显形；留白占下半部，结束于上满下空的版式。
-[Shot 3] At 00:01.800, the camera cuts to 硬切至正红底满版，巨型像素字"三采工作流"两行压屏，字间夹着马赛克小块飘落；博主像素小人从字缝间探头，结束于满版无留白构图。
-[Shot 4] At 00:02.600, the camera cuts to 硬切回奶白底，色块翻面：电光蓝色块从左侧滑入把画面切成两半，博主像素小人逐格跳过色块边缘，块状残影拖尾；结束于对角分割构图。
-[Shot 5] At 00:03.300, the camera cuts to 硬切至荧光粉底，巨型字"6G显存"居中压场，字下一台像素小主机图标逐格吞吐马赛克块；四周大面积留白，结束于居中极简版式。
-[Shot 6] At 00:04.000, the camera cuts to 硬切至奶白底分屏：左半屏的模糊视频相同画面，右高清视频相同画面，中线一条正红像素箭头从左指向右；对比构图定格一拍，结束于左右对峙版式。
-[Shot 7] At 00:05.200, the camera cuts to 硬切至电光蓝底，巨型字"高清视频"砸入，笔画带块状残影重影；博主像素小人在字下逐格蹦跳，像素碎屑四溅；结束于满版动态构图。
-[Shot 8] At 00:06.400, the camera cuts to 硬切回奶白底，博主像素小人坐上居中的像素导演台，身后四块监视器屏幕逐格亮起，屏幕内视频正在聚合变清晰；前景台面、中景小人、背景屏幕三层平面错位，结束于导演台掌镜构图。
-[Shot 9] At 00:08.000, the camera cuts to 硬切至极端留白：荧光柠檬黄底上仅一行小号像素字"原创三采工作流与导演台·从零学短剧可找我学"居中逐字打出，其余全部空白；结束于极简悬停版式。
-[Shot 10] At 00:09.000, the camera cuts to 长定格封面帧：奶白底，"班长captain"巨型像素粗体居中压场，其下"三采工作流·6G也能出片"，底部正红像素条内白字"班长"；所有色块与字对齐归位，全片唯一一次长停留，结束于完整可传播的海报构图。
-overall_soundscape: 每次硬切对应一记方波"咔哒"翻页音与色块碰撞声；小人的逐格动作配8-bit跳跃音，马赛克吞吐配方块摩擦短音；结尾定格处所有音效收干净，只留一声快门脆响。
-non_diegetic_music: 约128BPM的8-bit电子快拍，方波主旋律配噪声镲，每个重拍对应一次版面硬切与跳色；第9镜留白段音乐抽掉打击乐只留单音旋律悬停，结尾定格收在一记重低音正拍上。"""
+# 内置默认镜头词已移除（2026-12-23）：空提示词一律按 0 字送模型，避免污染外部导入视频或无词重绘。
+DEFAULT_SHOT_LINE = ""
 
 
 def _clamp_ref_fps(v):
@@ -1060,7 +1149,10 @@ def _load_video_frames(ref, start, end, max_frames, scale_to_canvas=False, size_
         raise RuntimeError("H3 Studio: PyAV is required to read reference videos.")
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: video not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到参考视频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架重新拖入你的视频或清空该槽位。" % ref
+        )
 
     slack = 0.75                      # seconds decoded past the out point
 
@@ -1179,7 +1271,10 @@ def _load_video_tail(ref, n, start_hint=0.0):
         raise RuntimeError("H3 Studio: PyAV is required to read reference videos.")
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: video not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到续接/参考视频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架或导演台重新选择本地视频。" % ref
+        )
 
     keep = deque(maxlen=max(1, int(n)))
     total = 0
@@ -1261,7 +1356,10 @@ def _load_audio(ref, start, end, max_seconds=None):
     """
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: audio not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到参考音频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架重新拖入你的音频或清空该槽位。" % ref
+        )
 
     start = max(0.0, float(start or 0.0))
     # 本条参考的结束时刻：显式窗口优先，窗口没封口时用 max_seconds 兜底。
@@ -2057,8 +2155,7 @@ def _resolve_wired_content(cfg, refs, prompt_text, log=None, has_external_media=
     """段内容的唯一写入口：接线才生效，断线即空。
 
     词与参考素材不再从面板镜像 / 中央库兜底 —— 连线是它们唯一的来源。
-    判据只看这里收口后的**最终词**：上游（含文案台中央库兜底）无论从哪里
-    补回旧词，只要最终非空就不套默认镜头，避免「看着空、其实有词」误判。
+    空提示词一律按 0 字送模型，不再注入任何内置默认演示词。
 
     ⚠ 边界（20261108）：first / last **不归本函数**。它们是 fl2va 的面板槽位
     锚点、在 SEG_KEY_OWNER 里归 submit，由 parse_h3_data 从 h3_data.slots 解析；
@@ -2071,22 +2168,12 @@ def _resolve_wired_content(cfg, refs, prompt_text, log=None, has_external_media=
         return len([s for s in (cfg.get(kind) or [])
                     if isinstance(s, dict) and (s.get("file") or s.get("asset_file"))])
 
-    _has_slot_media = (
-        bool(has_external_media)
-        or _n("images") > 0 or _n("videos") > 0 or _n("audios") > 0
-        or bool(isinstance(cfg.get("first"), dict)
-                and (cfg["first"].get("file") or cfg["first"].get("asset_file")))
-        or bool(isinstance(cfg.get("last"), dict)
-                and (cfg["last"].get("file") or cfg["last"].get("asset_file")))
-    )
-    if not str(cfg["prompt"]).strip():
-        if not _has_slot_media:
-            cfg["prompt"] = DEFAULT_SHOT_LINE
-            if log and str(DEFAULT_SHOT_LINE).strip():
-                log("【默认镜头】媒体架与文案台均为空，已套用默认镜头词 %d 字"
-                    % len(DEFAULT_SHOT_LINE))
-        elif log:
-            log("【默认镜头】媒体架或首/尾帧已有参考素材，跳过默认镜头词（按空提示词继续）")
+    _ = has_external_media
+    if not str(cfg["prompt"]).strip() and str(DEFAULT_SHOT_LINE).strip():
+        cfg["prompt"] = DEFAULT_SHOT_LINE
+        if log:
+            log("【默认镜头】媒体架与文案台均为空，已套用默认镜头词 %d 字"
+                % len(DEFAULT_SHOT_LINE))
     if log:
         words = str(cfg.get("prompt") or "")
         src = "接线" if (refs or prompt_text is not None) else "未接线"
@@ -4703,7 +4790,8 @@ class CSGlideCast:
             seg_s1_latent = (
                 _read_stage_latent(
                     _seg_name, clip_id, "s1", log, take=cfg["resume_first_take"],
-                    face_batch=cfg["resume_face_batch"], input_digest=cfg["first_input_digest"])
+                    face_batch=cfg["resume_face_batch"], input_digest=cfg["first_input_digest"],
+                    vae=vae, audio_vae=audio_vae)
                 if _need(8) else None
             )
             seg_s2_latent = (_read_stage_latent(_seg_name, clip_id, "s2", log) if _need(9) else None)
@@ -4718,7 +4806,8 @@ class CSGlideCast:
             elif _bus_ls == "s2" and seg_s2_latent is not None:
                 bus_latent = seg_s2_latent
             else:
-                bus_latent = (_read_stage_latent(_seg_name, clip_id, _bus_ls, log)
+                bus_latent = (_read_stage_latent(_seg_name, clip_id, _bus_ls, log,
+                                                 vae=vae, audio_vae=audio_vae)
                               if _bus_ls else None)
             if _bus_fs == "s2" and seg_s2_film is not None:
                 bus_film = seg_s2_film
@@ -5073,8 +5162,36 @@ def _audio_driver_stamp(raw):
 def first_stage_external_inputs(class_type, inputs, name, cid):
     """补齐中央库和素材中影响一采、但不直接出现在画布上的输入。"""
     if class_type == "CSGlideH3MediaRackCS" and isinstance(inputs.get("rack_data"), str):
-        from .csglide_media_rack import CSGlideH3MediaRack
-        return CSGlideH3MediaRack.IS_CHANGED(inputs["rack_data"])
+        from .csglide_media_rack import CSGlideH3MediaRack, parse_rack_data
+        raw_rack = inputs["rack_data"]
+        # 仅保留当前段实际参与执行的白名单字段，剥离全片 segs/cur/chain 等缓存，
+        # 避免多段运行或切段后关闭一采开二采误报「#257 一采上游输入已变化」。
+        inputs["rack_data"] = parse_rack_data(raw_rack)
+        return CSGlideH3MediaRack.IS_CHANGED(raw_rack)
+    if class_type == "CSGlideDeskCS" and isinstance(inputs.get("desk_data"), str):
+        # 仅保留当前段实际影响输出文本的字段，剥离其他段 segs 与前端元数据。
+        if inputs.get("外接提示词") is not None:
+            inputs["desk_data"] = {"external": True}
+        else:
+            try:
+                st = json.loads(inputs["desk_data"] or "{}")
+            except Exception:
+                st = {}
+            if not isinstance(st, dict):
+                st = {}
+            segs = st.get("segs") if isinstance(st.get("segs"), dict) else {}
+            eff_cid = (st.get("chain") or {}).get("clip") or cid or ""
+            seg_present = bool(eff_cid) and eff_cid in segs
+            seg_text = str(segs.get(eff_cid) or "") if seg_present else ""
+            pending = str(st.get("pending_seg") or "") if (not seg_present and not seg_text) else ""
+            inputs["desk_data"] = {
+                "global": str(st.get("global") or ""),
+                "seg": seg_text,
+                "seg_present": seg_present,
+                "pending_seg": pending,
+                "alias": st.get("alias"),
+            }
+        return None
     if class_type not in ("CSGlideCastCS", "CSGlideCastLegacyCS"):
         return None
     from .. import csglide_chain as chain

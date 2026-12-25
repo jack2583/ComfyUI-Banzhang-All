@@ -140,6 +140,19 @@ _批跑新片 = OrderedDict()
 _批跑新片锁 = threading.Lock()
 
 
+def _当前任务累计耗时():
+    """读取当前任务的累计执行耗时文本；无计时记录时返回 None。"""
+    try:
+        from comfy_execution.utils import current_prompt_id
+    except ImportError:
+        return None
+    prompt_id = current_prompt_id.get()
+    if not prompt_id:
+        return None
+    from .banzhang_dev_utils import video_elapsed_text
+    return video_elapsed_text(prompt_id)
+
+
 def _登记视频结果(result, node_id):
     """先把耗时绑定到成片，再由实时预览和执行历史共用同一份结果。"""
     output = result.get("ui") or {}
@@ -280,6 +293,23 @@ if HAS_SERVER:
 
         print(f"[Banzhang] 调色导出 → {结果.get('path', '')} | {结果.get('msg', '')}".strip())
         return web.json_response(结果)
+
+    @PromptServer.instance.routes.get("/banzhang_api/grade_luts")
+    async def 读取调色LUT列表接口(request):
+        return web.json_response({"luts": _list_lut_files()})
+
+    @PromptServer.instance.routes.get("/banzhang_api/grade_lut_file")
+    async def 读取调色LUT内容接口(request):
+        name = request.rel_url.query.get("name", "")
+        path = _resolve_lut_path(name)
+        if not path:
+            return web.Response(status=404, text="LUT not found")
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = f.read()
+            return web.Response(status=200, text=data, content_type="text/plain")
+        except Exception as e:
+            return web.Response(status=500, text=str(e))
 
 
     # ==========================================
@@ -486,178 +516,19 @@ def _has_nvenc(codec="h264_nvenc"):
     return ok
 
 
-# 调色参数的键名与默认值：调色台「应用并导出」走 bake 接口，节点上已无这些控件，
-# 仅供接口解析与烘焙成片报告使用（改名会同时影响前端面板的提交字段，勿单侧修改）
-TUNE_DEFAULTS = {
-    "🎨 饱和度": 1.0,
-    "✨ 泛光强度": 0.0, "✨ 泛光起点": 0.75, "✨ 泛光范围": 4.0,
-    "🌫️ 柔雾强度": 0.0, "🌫️ 柔焦范围": 4.0, "🌫️ 灰雾浓度": 0.30,
-    "🔥 暖晕强度": 0.0, "🔥 暖晕起点": 0.70, "🔥 暖晕范围": 5.0,
-}
-
-
-def _read_tune(kwargs):
-    """从 kwargs 读全部调色参数：旧工作流缺控件时取默认值，缺一个也不报错"""
-    tune = {}
-    for name, d in TUNE_DEFAULTS.items():
-        try:
-            v = float(kwargs.get(name, d))
-        except Exception:
-            v = d
-        if not (v == v):      # NaN
-            v = d
-        tune[name] = v
-    tune["🎨 饱和度"] = min(2.0, max(0.0, tune["🎨 饱和度"]))
-    tune["✨ 泛光强度"] = min(1.0, max(0.0, tune["✨ 泛光强度"]))
-    tune["✨ 泛光起点"] = min(0.95, max(0.0, tune["✨ 泛光起点"]))
-    tune["✨ 泛光范围"] = min(10.0, max(1.0, tune["✨ 泛光范围"]))
-    tune["🌫️ 柔雾强度"] = min(1.0, max(0.0, tune["🌫️ 柔雾强度"]))
-    tune["🌫️ 柔焦范围"] = min(10.0, max(1.0, tune["🌫️ 柔焦范围"]))
-    tune["🌫️ 灰雾浓度"] = min(1.0, max(0.0, tune["🌫️ 灰雾浓度"]))
-    tune["🔥 暖晕强度"] = min(1.0, max(0.0, tune["🔥 暖晕强度"]))
-    tune["🔥 暖晕起点"] = min(0.95, max(0.0, tune["🔥 暖晕起点"]))
-    tune["🔥 暖晕范围"] = min(10.0, max(1.0, tune["🔥 暖晕范围"]))
-    return tune
-
-
-def _tune_text(tune):
-    """详情面板的调色行：只列出真正生效的项"""
-    t = ""
-    if abs(tune["🎨 饱和度"] - 1.0) > 1e-4:
-        t += f"🎨 饱和度 : {tune['🎨 饱和度']:g}\n"
-    if tune["✨ 泛光强度"] > 1e-4:
-        t += f"✨ 泛光 : {tune['✨ 泛光强度']:g} / 起点 {tune['✨ 泛光起点']:g} / 范围 {tune['✨ 泛光范围']:g}\n"
-    if tune["🌫️ 柔雾强度"] > 1e-4:
-        t += f"🌫️ 柔雾 : {tune['🌫️ 柔雾强度']:g} / 范围 {tune['🌫️ 柔焦范围']:g} / 灰雾 {tune['🌫️ 灰雾浓度']:g}\n"
-    if tune["🔥 暖晕强度"] > 1e-4:
-        t += f"🔥 暖晕 : {tune['🔥 暖晕强度']:g} / 起点 {tune['🔥 暖晕起点']:g} / 范围 {tune['🔥 暖晕范围']:g}\n"
-    return t
-
-
-def _blur_direct(x, s):
-    """原尺寸可分离高斯：横向一遍、纵向一遍。x: NCHW"""
-    r = max(1, int(3 * s))
-    k = torch.arange(-r, r + 1, dtype=x.dtype, device=x.device)
-    kern = torch.exp(-0.5 * (k / s) ** 2)
-    kern = kern / kern.sum()
-    n, c, h, w = x.shape
-    t = x.reshape(n * c, 1, h, w)
-    t = F.conv2d(F.pad(t, (r, r, 0, 0), mode="replicate"), kern.view(1, 1, 1, -1))
-    t = F.conv2d(F.pad(t, (0, 0, r, r), mode="replicate"), kern.view(1, 1, -1, 1))
-    return t.reshape(n, c, h, w)
-
-
-def _blur(x, s, ds_min=6.0, short_min=192):
-    """高斯模糊，replicate 填充避免边缘发黑。x: NCHW
-
-    sigma 是按画面宽度算出来的（见 _apply_tuning 的 rad * 0.00x * w），4K 下
-    涨到 90 以上、核宽近 600 像素，逐帧六次这种卷积——这是调色导出慢的主因。
-    模糊是纯低频操作，放到 1/ds 的小图上算完再放大回来，像素量与核宽同时
-    缩小。实测（3090）：4K 13~16 倍、1080p 5 倍，与全尺寸结果平均差 0.07
-    灰阶（0-255），肉眼不可分辨。
-
-    sigma 小时 ds 落到 1，走原尺寸路径，不引入额外插值误差；short_min 保证
-    小图短边不低于 192，低分辨率素材不会为了省算力而糊过头。
-    """
-    ds = max(1, int(s // ds_min))
-    ds = min(ds, max(1, min(x.shape[-2], x.shape[-1]) // short_min))
-    h, w = x.shape[-2] // ds, x.shape[-1] // ds
-    if ds > 1 and h >= 2 and w >= 2:
-        small = F.interpolate(x, size=(h, w), mode="area")
-        small = _blur_direct(small, s / ds)
-        return F.interpolate(small, size=(x.shape[-2], x.shape[-1]),
-                             mode="bilinear", align_corners=False)
-    return _blur_direct(x, s)
-
-
-def _bright_pass(x, thr):
-    """提取亮部：用亮度做 mask 但保留原色，低于 thr 的全部压成 0。x: NCHW"""
-    lum = x[:, 0:1] * 0.299 + x[:, 1:2] * 0.587 + x[:, 2:3] * 0.114
-    mask = torch.clamp((lum - thr) / max(1e-4, 1.0 - thr), 0.0, 1.0)
-    return x * mask
-
-
-@torch.inference_mode()
-def _apply_tuning(images, tune):
-    """合并调色：饱和度 + 泛光 + 暖晕 + 柔雾 在单次遍历内完成。
-
-    四种效果各自单独实现过时，一次调色要经历 4 次 NHWC↔NCHW 转置、4 次分批
-    循环、4 次显存回退判定；合并后只需一次遍历，并全程 inference_mode 关掉
-    autograd 记录——显著降低「调好参数后生成偏慢」的开销。
-    处理顺序：饱和度 → 泛光 → 暖晕 → 柔雾。
-    """
-    sat = tune["🎨 饱和度"]
-    bloom_i, bloom_t, bloom_r = tune["✨ 泛光强度"], tune["✨ 泛光起点"], tune["✨ 泛光范围"]
-    warm_i, warm_t, warm_r = tune["🔥 暖晕强度"], tune["🔥 暖晕起点"], tune["🔥 暖晕范围"]
-    soft_i, soft_r, haze = tune["🌫️ 柔雾强度"], tune["🌫️ 柔焦范围"], tune["🌫️ 灰雾浓度"]
-
-    need_sat = abs(sat - 1.0) > 1e-4
-    need_bloom = bloom_i > 1e-4
-    need_warm = warm_i > 1e-4
-    need_soft = soft_i > 1e-4
-    if not (need_sat or need_bloom or need_warm or need_soft):
-        return images
-
-    # 参数预归一化（写代码时保持与单独实现版取值一致，避免手滑改错）
-    bloom_thr = min(0.99, max(0.0, float(bloom_t)))
-    bloom_rad = min(10.0, max(1.0, float(bloom_r)))
-    warm_thr = min(0.99, max(0.0, float(warm_t)))
-    warm_rad = min(10.0, max(1.0, float(warm_r)))
-    warm_tint = (1.35, 0.60, 0.28)
-    soft_mix = soft_i * 0.5
-    soft_rad = min(10.0, max(1.0, float(soft_r)))
-    soft_hz = min(1.0, max(0.0, float(haze)))
-    soft_contrast = 1.0 - soft_hz * 0.18
-    soft_lift = soft_hz * 0.055
-
-    def _batch(t):
-        n, h, w, _ = t.shape
-        # 批次上限：CUDA 上按实时可用显存算，CPU 上固定 4 帧。
-        # 旧口径写死 400 万像素预算，4K（829 万）一除就是 0，兜底成 1——
-        # 等于逐帧跑，显卡完全吃不饱。每帧峰值按 6 份 float32 估（输入 /
-        # 输出 / 中间量），只取四成可用显存，别把生成模型的位置挤掉。
-        step = 4
-        if t.is_cuda:
-            try:
-                free, _ = torch.cuda.mem_get_info()
-                step = max(1, min(16, int(free * 0.4) // max(1, h * w * 3 * 4 * 6)))
-            except Exception:
-                pass
-        # 预分配输出、逐块写回：不再把每块结果攒在列表里最后 torch.cat。
-        # 攒列表 + cat 会再申请一份与整段等大的连续内存，长片开启调色时
-        # 就是这一份把内存顶爆的。写回式只多一份输出，峰值与块大小无关。
-        out = torch.empty((n, h, w, 3), dtype=t.dtype, device=t.device)
-        for s in range(0, n, step):
-            e = min(s + step, n)
-            x = t[s:e, :, :, :3].permute(0, 3, 1, 2)          # NHWC → NCHW
-            if need_sat:
-                gray = x[:, 0:1] * 0.299 + x[:, 1:2] * 0.587 + x[:, 2:3] * 0.114
-                x = torch.clamp(gray + (x - gray) * sat, 0.0, 1.0)
-            if need_bloom:
-                glow = _blur(_bright_pass(x, bloom_thr), max(1.0, bloom_rad * 0.005 * w))
-                x = torch.clamp(x + glow * bloom_i, 0.0, 1.0)
-            if need_warm:
-                glow = _blur(_bright_pass(x, warm_thr), max(1.0, warm_rad * 0.005 * w))
-                glow = torch.cat([glow[:, 0:1] * warm_tint[0],
-                                  glow[:, 1:2] * warm_tint[1],
-                                  glow[:, 2:3] * warm_tint[2]], dim=1)
-                x = torch.clamp(x + glow * warm_i, 0.0, 1.0)
-            if need_soft:
-                x = x * (1 - soft_mix) + _blur(x, max(0.5, soft_rad * 0.0022 * w)) * soft_mix
-                x = torch.clamp((x - 0.5) * soft_contrast + 0.5 + soft_lift, 0.0, 1.0)
-            out[s:e, :, :, :] = x.permute(0, 2, 3, 1)          # NCHW → NHWC，就地写回
-        return out
-
-    try:
-        return _batch(images)
-    except Exception as e:
-        print(f"[Banzhang] 调色 GPU 处理失败，回退 CPU: {e}")
-        try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-        return _batch(images.detach().cpu())
+# 调色管线已抽离至 core/banzhang_video_grade.py（一级校色 + 3D LUT + 光学氛围 + 电影质感）
+# 此处保留原符号名供内部与旧调用兼容
+from ..core.banzhang_video_grade import (  # noqa: E402
+    TUNE_DEFAULTS,
+    read_tune as _read_tune,
+    tune_text as _tune_text,
+    apply_tuning as _apply_tuning,
+    list_lut_files as _list_lut_files,
+    resolve_lut_path as _resolve_lut_path,
+    _blur_direct,
+    _blur,
+    _bright_pass,
+)
 
 
 def _build_encode_candidates(fmt_str, w_ext, h_ext, n_frames, ext, fps=24.0):
@@ -766,58 +637,6 @@ def _规整通道np(x):
     if c == 2:
         return np.repeat(x[..., :1], 3, axis=-1)
     return x[..., :3]  # RGBA 等：丢弃 alpha
-
-
-def _视频末帧数组(video_path):
-    """从落盘视频取最后一帧 → uint8 RGB ndarray（供「末帧截图」用）。
-
-    超分/三采成片动辄上千帧 4K，从头解到尾会炸内存和 CPU：PyAV 先 seek 到
-    视频末尾附近再解码；seek 失败退回 ffmpeg -sseof；都不行才整段解码兜底。
-    GIF/WEBP 走 PIL 直接跳到最后一帧。
-    """
-    ext = os.path.splitext(str(video_path or ""))[1].lower()
-    if ext in (".gif", ".webp") and HAS_PIL:
-        with Image.open(video_path) as im:
-            im.seek(max(0, getattr(im, "n_frames", 1) - 1))
-            return np.ascontiguousarray(np.array(im.convert("RGB")))
-
-    if HAS_AV:
-        try:
-            import av
-            with av.open(video_path) as container:
-                streams = container.streams.video
-                if not streams:
-                    raise RuntimeError("视频没有视频流")
-                stream = streams[0]
-                duration = container.duration or getattr(stream, "duration", None)
-                if duration and stream.time_base:
-                    try:
-                        # container.seek 的偏移单位是 stream.time_base，不是微秒
-                        target = int(float(duration) / 1_000_000 / float(stream.time_base))
-                        container.seek(target, backward=True, stream=stream)
-                    except Exception as e:
-                        print(f"[Banzhang] 末帧截图 seek 失败，从头部解码: {e}")
-                frame = None
-                for frame in container.decode(video=0):
-                    pass
-                if frame is not None:
-                    return np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
-        except Exception as e:
-            print(f"[Banzhang] 末帧截图 PyAV 解码失败，改走 ffmpeg: {e}")
-
-    if _has_ffmpeg() and HAS_PIL:
-        try:
-            import io
-            r = subprocess.run(
-                [_ffmpeg_exe(), "-v", "error", "-sseof", "-0.5", "-i", str(video_path),
-                 "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
-                capture_output=True, timeout=180)
-            if r.returncode == 0 and r.stdout:
-                with Image.open(io.BytesIO(r.stdout)) as im:
-                    return np.ascontiguousarray(np.array(im.convert("RGB")))
-        except Exception as e:
-            print(f"[Banzhang] 末帧截图 ffmpeg 解码失败: {e}")
-    raise RuntimeError("取不到视频末帧（PyAV / ffmpeg 都没解出画面）")
 
 
 def _规整通道(images):
@@ -1127,7 +946,7 @@ def _bake_video_tuned(src_path, tune, save_dir, out_fps=None):
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                         stdout=subprocess.DEVNULL, stderr=err_f)
 
-                def _tune_batch(arrs):
+                def _tune_batch(arrs, frame_offset=0):
                     """一批已解码的 RGB uint8 帧 → torch 调色 → 转回 uint8。
 
                     GPU 可用时在显卡上调色（卷积快几十倍），显存不足等异常整批
@@ -1144,7 +963,7 @@ def _bake_video_tuned(src_path, tune, save_dir, out_fps=None):
                             # 1.6GB float32 的分配与写（实测省一半耗时）
                             t = t.cuda(non_blocking=True)
                         t = t.float().div_(255.0)
-                        t = _apply_tuning(t, tune)
+                        t = _apply_tuning(t, tune, frame_offset=frame_offset)
                         return t.mul(255).round_().clamp_(0, 255).to(torch.uint8)
 
                     u8 = None
@@ -1209,12 +1028,12 @@ def _bake_video_tuned(src_path, tune, save_dir, out_fps=None):
                             raise item
                         buf.append(item)
                         if len(buf) >= batch_max:
-                            write_q.put(_tune_batch(buf))
+                            write_q.put(_tune_batch(buf, frames_written))
                             frames_written += len(buf)
                             _bake_progress(src_path, frames_written, n_frames)
                             buf = []
                     if buf:
-                        write_q.put(_tune_batch(buf))
+                        write_q.put(_tune_batch(buf, frames_written))
                         frames_written += len(buf)
                         _bake_progress(src_path, frames_written, n_frames)
                     write_q.put(None)
@@ -1341,6 +1160,7 @@ def _strip_view_ds(workflow_data):
     extra = workflow_data.get("extra")
     if isinstance(extra, dict):
         extra.pop("ds", None)
+        extra.pop("bz_carry_elapsed_ms", None)
 
 
 def _video_workflow_json(workflow, node_id, preview):
@@ -1549,115 +1369,20 @@ def _declare_film_identity(prompt, node_id):
             "bz_arch_why": "存档节点已并入 VAE 快速解码，改按阶段认片"}
 
 
-# ==========================================
-# 出片默认位置 / 文件前缀（共享 output 根 + 阶段子目录）
-# ==========================================
-# 「📂 自定义保存路径」留空 = 走这里的默认：ComfyUI output 根下按阶段分目录。
-# 一旦手填了路径就整串照用（连子目录都不加），这就是「手动指定除外」的口径。
-输出子目录 = ("一采", "二采", "三采", "超分")
-前缀跟随工程名 = "跟随工程名"
-
-
-def _上游类型集合(prompt, node_id, max_hop=12):
-    """从本节点输入向上收集 class_type（允许穿过视频合并节点），用来认超分链。"""
-    graph = prompt if isinstance(prompt, dict) else {}
-    found = set()
-    frontier = []
-    for v in ((graph.get(str(node_id)) or {}).get("inputs") or {}).values():
-        if isinstance(v, list) and len(v) == 2:
-            frontier.append(str(v[0]))
-    seen = set()
-    for _ in range(max_hop):
-        nxt = []
-        for nid in frontier:
-            if nid in seen:
-                continue
-            seen.add(nid)
-            spec = graph.get(nid) or {}
-            cls = str(spec.get("class_type") or "")
-            if cls:
-                found.add(cls)
-            for v in (spec.get("inputs") or {}).values():
-                if isinstance(v, list) and len(v) == 2:
-                    nxt.append(str(v[0]))
-        frontier = nxt
-    return found
-
-
-def _阶段子目录(prompt, node_id):
-    """默认落盘子目录：超分 / 三采 / 二采 / 一采。
-
-    判据与收片端同一套：上游有 RTX 超分 → 超分；RelayVSR → 三采；
-    bz_stage=s2 → 二采；其余 → 一采。认不出来一律落「一采」，绝不乱猜二采。
-    """
-    if any("SuperResolution" in t for t in _上游类型集合(prompt, node_id)):
-        return "超分"
+def _try_live_collect_stage(declare, file_path, prompt_data, node_id):
+    """分段片落盘后立刻推送到导演台档案，让时间轴和监视器逐阶实时更新。"""
+    if not isinstance(declare, dict) or declare.get("bz_role") != "segment":
+        return
+    name = declare.get("bz_name") or ""
+    cid = declare.get("bz_cid") or ""
+    stage = declare.get("bz_stage") or ""
+    if not (name and cid and stage and file_path):
+        return
     try:
-        ident = _declare_film_identity(prompt, node_id)
-    except Exception:
-        return "一采"
-    if str(ident.get("bz_variant") or "") == "final":
-        return "三采"
-    if str(ident.get("bz_stage") or "") == "s2":
-        return "二采"
-    return "一采"
-
-
-def _解析文件前缀(prefix, prompt, node_id):
-    """前缀默认 = 导演台工程名；手填了别的值就原样用（手动指定除外）。"""
-    raw = str(prefix or "").strip()
-    if raw and raw != 前缀跟随工程名:
-        return raw
-    try:
-        name = str(_declare_film_identity(prompt, node_id).get("bz_name") or "").strip()
-    except Exception:
-        name = ""
-    return name or raw or "班长作品"
-
-
-def _整理相对保存路径(custom_path):
-    """把「📂 自定义保存路径」整理成相对 ComfyUI output 的子目录；非法就中文报错。
-
-    无论默认还是手填，output 都是唯一根目录 —— 手填的只是「output 下面哪一层」。
-    """
-    raw = str(custom_path or "").strip()
-    if not raw:
-        return ""
-    p = raw
-    # 资源管理器「复制文件地址」带双引号；中文输入法下还可能粘成全角引号
-    if len(p) >= 2 and p[0] in "\"'“”" and p[-1] in "\"'“”":
-        p = p[1:-1].strip()
-    if p.lower().startswith("file://"):
-        p = p[7:]
-        # file:///D:/作品 → 去掉多出来的前导斜杠
-        if len(p) > 2 and p[0] in "/\\" and p[2] == ":":
-            p = p[1:]
-    p = os.path.expandvars(os.path.expanduser(p)).strip()
-
-    # 盘符 / UNC 一律不收：这里只认 output 之下的相对路径
-    drive, tail = os.path.splitdrive(p)
-    if drive:
-        raise RuntimeError(
-            f"📂 保存路径要相对 ComfyUI output 填，例如「我的作品/一采」"
-            f"（现在填的是「{raw}」）")
-
-    tail = tail.replace("/", os.sep).lstrip(os.sep)
-    非法 = sorted({c for c in tail if c in '<>:"|?*' or ord(c) < 32})
-    if 非法:
-        raise RuntimeError(
-            f"📂 路径里有不能用于文件夹名的字符：{' '.join(非法)}（请删掉后重填）")
-    parts = [x for x in tail.split(os.sep) if x not in ("", ".")]
-    if any(x == ".." for x in parts):
-        raise RuntimeError("📂 保存路径不能含「..」—— output 就是根目录，不能再往外跳")
-    return os.path.join(*parts) if parts else ""
-
-
-def _保存子目录(custom_path, subdir=""):
-    """返回相对 output 的最终子目录：手填优先，留空用阶段目录。"""
-    raw = str(custom_path or "").strip()
-    if not raw:
-        return subdir if subdir in 输出子目录 else ""
-    return _整理相对保存路径(raw)
+        from .. import csglide_chain as _cc
+        _cc.collect_stage_live(name, cid, stage, file_path, prompt_data, node_id=str(node_id or ""))
+    except Exception as _exc:
+        print("[H3 档案] 逐阶实时收片跳过（%s / %s）：%s" % (cid, stage, _exc))
 
 
 提示音静音项 = "🔇 不播放提示音"
@@ -1766,11 +1491,11 @@ class banzhangVideoCombine:
         return cand if os.path.isfile(cand) else ""
 
     # === 直接采用成品视频文件：保存到自定义路径（唯一位置）或输出目录，不做重新编码 ===
-    def _adopt_existing(self, src_path, prefix, node_id, custom_path, prompt_data=None, extra_pnginfo_data=None, save_metadata=True, want_ext="", extra_note="", stage_dir=""):
+    def _adopt_existing(self, src_path, prefix, node_id, custom_path, prompt_data=None, extra_pnginfo_data=None, save_metadata=True, want_ext="", extra_note=""):
         源容器 = os.path.splitext(src_path)[1].lstrip(".").lower() or "mp4"
         src_ext = 源容器
-        # 自定义路径生效时为唯一保存位置；否则落 output/<阶段子目录>/
-        save_dir = self._解析保存目录(custom_path, stage_dir)
+        # 自定义路径生效时为唯一保存位置，output 不再留文件（预览走 /banzhang_api/video_file 接口）
+        save_dir = self._解析保存目录(custom_path)
 
         save_prefix = f"{_safe_name(prefix) or '班长作品'}_N{_safe_name(node_id)}"
 
@@ -1803,6 +1528,9 @@ class banzhangVideoCombine:
                     preview = {"filename": file_name, "subfolder": "", "type": "output",
                                "src_path": file_path,
                                "abs_path": file_path if custom_path and custom_path.strip() else ""}
+                    elapsed = _当前任务累计耗时()
+                    if elapsed:
+                        preview["bz_et_cumulative_time"] = elapsed
                     adopt_meta["workflow"] = _video_workflow_json(extra_pnginfo_data["workflow"], node_id, preview)
             if adopt_meta or 需要换壳:
                 if _embed_workflow_metadata(src_path, file_path, adopt_meta, src_ext):
@@ -1885,12 +1613,11 @@ class banzhangVideoCombine:
             abs_path = ""
 
         _declare = _declare_film_identity(prompt_data, node_id)
+        _try_live_collect_stage(_declare, file_path, prompt_data, node_id)
         return {
             "ui": {
                 "painter_output": [dict(
-                    {"filename": file_name,
-                     "subfolder": _保存子目录(custom_path, stage_dir),
-                     "type": "output",
+                    {"filename": file_name, "subfolder": "", "type": "output",
                      "abs_path": abs_path, "src_path": file_path,
                      "fps": fps, "frame_count": n_frames}, **_declare)],
                 "detail_info": [detail_report]
@@ -1899,11 +1626,11 @@ class banzhangVideoCombine:
         }
 
     # === 图片模式：逐张保存为 PNG（可选择嵌入工作流元数据），不走视频编码 ===
-    def _save_images(self, images, prefix, node_id, custom_path, prompt_data, extra_pnginfo_data, save_metadata, audio=None, stage_dir=""):
+    def _save_images(self, images, prefix, node_id, custom_path, prompt_data, extra_pnginfo_data, save_metadata, audio=None):
         if not HAS_PIL:
             raise RuntimeError("缺少 Pillow，无法保存图片")
 
-        save_dir = self._解析保存目录(custom_path, stage_dir)
+        save_dir = self._解析保存目录(custom_path)
 
         save_prefix = f"{_safe_name(prefix) or '班长作品'}_N{_safe_name(node_id)}"
         n_frames, h, w, c = images.shape
@@ -1946,9 +1673,8 @@ class banzhangVideoCombine:
 
         return {
             "ui": {
-                "painter_output": [{"filename": n,
-                                    "subfolder": _保存子目录(custom_path, stage_dir),
-                                    "type": "output", "abs_path": abs_path} for n, _ in saved],
+                "painter_output": [{"filename": n, "subfolder": "", "type": "output",
+                                    "abs_path": abs_path} for n, _ in saved],
                 "detail_info": [detail_report]
             },
             # 图片模式没有视频：第 2 路明确给空，避免下游拿到上一轮的对象
@@ -1971,8 +1697,7 @@ class banzhangVideoCombine:
                     "WEBP (动图)",
                     _MP4_444_10BIT,
                 ],),
-                "🏷️ 文件前缀": ("STRING", {"default": 前缀跟随工程名,
-                                     "tooltip": "默认跟随导演台工程名；改名后出片前缀同步变。手填别的值即固定不再跟随"}),
+                "🏷️ 文件前缀": ("STRING", {"default": "班长作品"}),
                 "💾 保存元数据": ("BOOLEAN", {"default": True}),
                 # 提示音（从原「全能显存净化」节点迁来）：默认静音，避免旧工作流突然发声
                 "🔔 提示音文件": (_list_notify_sounds(), {"default": 提示音静音项,
@@ -1986,12 +1711,7 @@ class banzhangVideoCombine:
                 "🖼️ 图像": ("IMAGE",),
                 "🎬 视频文件": ("VIDEO",),
                 "🎵 音频": ("AUDIO",),
-                "📂 自定义保存路径": ("STRING", {"default": "",
-                                         "tooltip": "相对 ComfyUI output 的子目录，例如「我的作品/一采」；留空则按一采/二采/三采/超分自动分目录"}),
-                # 必须追加在最后：旧工作流按位置回填 widgets_values，插到中间会整体错位。
-                "🖼️ 同时保存末帧截图": ("BOOLEAN", {"default": False,
-                                          "label_on": "开", "label_off": "关",
-                                          "tooltip": "出片同时保存最后一帧 PNG：与视频同目录、同主文件名（仅后缀换成 .png），PNG 内写入完整工作流 / 参数 / 提示词元数据"}),
+                "📂 自定义保存路径": ("STRING", {"default": ""}),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -2224,14 +1944,26 @@ class banzhangVideoCombine:
         return ret
 
     def _出片后净化(self):
-        """与「🧹 全能系统净化」共用同一套清理实现（卸载模型 + 清缓存 + VBAR 深度回收）。"""
+        """与「🧹 全能系统净化」共用同一套清理实现（卸载模型 + 清缓存 + 离群 VBAR + 流缓存回收）。
+
+        默认不裁锁页内存与工作集，避免多段出片（如一采→二采）中途误伤主机权重缓存。
+        """
         try:
             import comfy.model_management as 模型管理
             清理前 = 模型管理.get_free_memory()
-            from .banzhang_vram_cleaner import 执行深度清理
-            执行深度清理(True, True)
-            释放 = (模型管理.get_free_memory() - 清理前) / 1024**3
-            print(f"🧹 [视频合并] 出片后自动净化 | 释放显存 {释放:.2f} GB")
+            from .banzhang_vram_cleaner import 执行深度清理, aimdo_enabled
+            执行深度清理(True, True, 裁工作集_=False)
+            清理后 = 模型管理.get_free_memory()
+            释放 = (清理后 - 清理前) / 1024**3
+            剩余显存 = 清理后 / 1024**3
+            aimdo_str = ""
+            try:
+                if aimdo_enabled():
+                    import comfy_aimdo.control as _aimdo_ctl
+                    aimdo_str = f" | AIMDO剩余 {_aimdo_ctl.get_total_vram_usage()/1024**3:.2f} GB"
+            except Exception:
+                pass
+            print(f"🧹 [视频合并] 出片后自动净化 | 释放显存 {释放:.2f} GB | 可用显存 {剩余显存:.2f} GB{aimdo_str}")
         except Exception as e:
             print(f"[视频合并] ⚠️ 自动净化失败（不影响出片）: {e}")
 
@@ -2273,8 +2005,7 @@ class banzhangVideoCombine:
                 ret = self._save_images(ctx["images_out"] if ctx.get("images_out") is not None else ctx["images"],
                                         ctx["prefix"], ctx["node_id"],
                                         ctx["custom_path"], ctx["prompt"],
-                                        ctx["extra_pnginfo"], ctx["save_metadata"], ctx["audio"],
-                                        stage_dir=ctx.get("stage_dir", ""))
+                                        ctx["extra_pnginfo"], ctx["save_metadata"], ctx["audio"])
                 self._响提示音(ctx["提示音"])
                 return ret
 
@@ -2296,14 +2027,6 @@ class banzhangVideoCombine:
         ext_map = {"MP4": "mp4", "MOV": "mov", "MKV": "mkv", "WEBM": "webm", "GIF": "gif", "WEBP": "webp"}
         out_fps = float(kwargs.get("⏱️ 帧率", 24.0))
         print(f"[Banzhang] 合并参数 → 帧率={out_fps:g}")
-
-        prompt_data = kwargs.get("prompt", None)
-        node_id = kwargs.get("unique_id", "000")
-        # 默认：落 output/<阶段>/，前缀 = 导演台工程名。手填其一即各自走手填值。
-        stage_dir = _阶段子目录(prompt_data, node_id)
-        prefix = _解析文件前缀(kwargs.get("🏷️ 文件前缀", 前缀跟随工程名), prompt_data, node_id)
-        if stage_dir or prefix:
-            print(f"[Banzhang] 出片默认 → 子目录「{stage_dir}」｜前缀「{prefix}」")
 
         images = kwargs.get("🖼️ 图像")
         # 「🎞️ 帧流」从未在 INPUT_TYPES 声明过（帧包经「🖼️ 图像」口的鸭子类型进入），
@@ -2329,13 +2052,11 @@ class banzhangVideoCombine:
             # 容器后缀：VIDEO 采用分支也要按用户所选格式换壳，不能等编码分支才算
             "ext": next((v for k, v in ext_map.items() if k in fmt_str), "mp4"),
             "is_anim": ("GIF" in fmt_str or "WEBP" in fmt_str),
-            "prefix": prefix,
-            "node_id": node_id,
-            "stage_dir": stage_dir,
+            "prefix": kwargs.get("🏷️ 文件前缀", "班长作品"),
+            "node_id": kwargs.get("unique_id", "000"),
             "custom_path": kwargs.get("📂 自定义保存路径", ""),
             "save_metadata": kwargs.get("💾 保存元数据", True),
-            "保存末帧截图": bool(kwargs.get("🖼️ 同时保存末帧截图", False)),
-            "prompt": prompt_data,
+            "prompt": kwargs.get("prompt", None),
             "extra_pnginfo": kwargs.get("extra_pnginfo", None),
             "audio": kwargs.get("🎵 音频"),
             "提示音": kwargs.get("🔔 提示音文件") or 提示音静音项,
@@ -2355,28 +2076,58 @@ class banzhangVideoCombine:
         return {"n_frames": n_frames, "h": h, "w": w,
                 "w_ext": (w // 2) * 2, "h_ext": (h // 2) * 2}
 
-    def _解析保存目录(self, custom_path, subdir=""):
-        """把保存路径变成可用的绝对目录；不行就用中文说清为什么。
+    def _解析保存目录(self, custom_path):
+        """把用户手填的保存路径变成可用的绝对目录；不行就用中文说清为什么。
 
-        ComfyUI output 是唯一根目录：没手填 → output/<阶段子目录>（例如
-        output/一采/）；手填 → output/<手填的相对路径>，不再整串照用绝对路径。
-        统一在这里翻译 Windows 原始异常，免得界面直接甩 WinError。
+        原来三处各写一遍 `os.makedirs(custom_path.strip())`，Windows 原始异常
+        直接抛到界面：盘符不存在报「拒绝访问 WinError 5」、带引号粘贴报
+        「语法不正确 WinError 123」、填成文件路径报「已存在 WinError 183」——
+        每一条都看不出该改哪里。
         """
-        rel = _保存子目录(custom_path, subdir)
-        base = os.path.join(self.output_dir, rel) if rel else self.output_dir
+        raw = str(custom_path or "").strip()
+        if not raw:
+            return self.output_dir
 
-        if os.path.exists(base) and not os.path.isdir(base):
-            raise RuntimeError(f"📂「{base}」是一个文件，不是文件夹，请换个目录名")
+        p = raw
+        # 资源管理器「复制文件地址」带双引号；中文输入法下还可能粘成全角引号
+        if len(p) >= 2 and p[0] in "\"'“”" and p[-1] in "\"'“”":
+            p = p[1:-1].strip()
+        if p.lower().startswith("file://"):
+            p = p[7:]
+            # file:///D:/作品 → 去掉多出来的前导斜杠
+            if len(p) > 2 and p[0] in "/\\" and p[2] == ":":
+                p = p[1:]
+        p = os.path.expandvars(os.path.expanduser(p)).strip()
+
+        if not os.path.isabs(p):
+            raise RuntimeError(
+                f"📂 自定义保存路径要填完整路径，例如 D:\\作品（现在填的是「{raw}」）")
+
+        drive, _ = os.path.splitdrive(p)
+        if drive and not os.path.exists(drive + os.sep):
+            raise RuntimeError(
+                f"📂 这台机器上没有 {drive} 盘，路径「{p}」用不了，请换成现有的盘")
+
+        # 冒号只允许出现在盘符里：其余位置会被 Windows 当成 NTFS 数据流分隔符
+        体 = p[len(drive):]
+        非法 = sorted({c for c in 体 if c in '<>:"|?*' or ord(c) < 32})
+        if 非法:
+            raise RuntimeError(
+                f"📂 路径里有不能用于文件夹名的字符：{' '.join(非法)}（请删掉后重填）")
+
+        if os.path.exists(p) and not os.path.isdir(p):
+            raise RuntimeError(
+                f"📂「{p}」是一个文件，不是文件夹。请填文件夹路径，例如 D:\\作品")
 
         try:
-            os.makedirs(base, exist_ok=True)
+            os.makedirs(p, exist_ok=True)
         except PermissionError as e:
             raise RuntimeError(
-                f"📂 没有权限在「{base}」里写文件（{e.strerror or '拒绝访问'}）。"
-                f"请换个目录名，或用管理员身份启动 ComfyUI") from None
+                f"📂 没有权限在「{p}」里写文件（{e.strerror or '拒绝访问'}）。"
+                f"请换一个文件夹（例如 D:\\作品），或用管理员身份启动 ComfyUI") from None
         except OSError as e:
-            raise RuntimeError(f"📂 无法创建文件夹「{base}」：{e.strerror or e}") from None
-        return base
+            raise RuntimeError(f"📂 无法创建文件夹「{p}」：{e.strerror or e}") from None
+        return p
 
     @staticmethod
     def _next_path(save_dir, save_prefix, ext):
@@ -2418,46 +2169,6 @@ class banzhangVideoCombine:
             print("[Banzhang] 当前 ComfyUI 无 VideoFromFile，视频透传退回文件路径")
         return file_path
 
-    def _保存末帧截图(self, ctx, video_path, images=None):
-        """出片结束后存最后一帧 PNG：路径/主文件名与视频完全一致，元数据带工作流。
-
-        命名直接取 video_path 去掉扩展名 —— 视频叫 xxx_N467_0001.mp4，
-        截图就叫同目录的 xxx_N467_0001.png，编号、阶段子目录、前缀都不再猜。
-
-        PNG 元数据：prompt = 完整 API 工作流（模型 / 参数 / 提示词都在里面），
-        workflow = 完整 UI 工作流（节点坐标、分组、画布视角原样保留），
-        拖回 ComfyUI 画布即可还原出片时的排版。截图失败只告警，不把已经
-        成功的视频标红。
-        """
-        if not ctx.get("保存末帧截图") or not video_path or not os.path.isfile(video_path):
-            return
-        if not HAS_PIL:
-            print("[Banzhang] ⚠️ 末帧截图跳过：缺少 Pillow")
-            return
-        try:
-            png_path = os.path.splitext(video_path)[0] + ".png"
-            if images is not None and getattr(images, "shape", None) and images.shape[0] > 0:
-                arr = _帧转u8(images[-1])
-            else:
-                arr = _视频末帧数组(video_path)
-
-            meta = PngInfo()
-            prompt_data = ctx.get("prompt")
-            if prompt_data is not None:
-                # ensure_ascii 保持默认：PNG tEXt 是 latin-1，中文必须转成 \uXXXX
-                meta.add_text("prompt", json.dumps(prompt_data))
-            extra = ctx.get("extra_pnginfo")
-            workflow = extra.get("workflow") if isinstance(extra, dict) else None
-            if workflow is not None:
-                meta.add_text("workflow", json.dumps(workflow))
-            meta.add_text("bz_shot_video", os.path.basename(video_path))
-            meta.add_text("bz_shot_stage", str(ctx.get("stage_dir") or ""))
-
-            Image.fromarray(arr).save(png_path, pnginfo=meta, compress_level=4)
-            print(f"[Banzhang] 📸 末帧截图: {png_path}")
-        except Exception as e:
-            print(f"[Banzhang] ⚠️ 末帧截图失败（视频已正常出片，不受影响）: {e}")
-
     def _出口成品直采(self, ctx):
         """接了「🎬 视频文件」：采用上游成品，只按用户所选格式换壳，不重新编码。"""
         提示 = ""
@@ -2467,12 +2178,10 @@ class banzhangVideoCombine:
             提示 += "\n⚠️ 同时接了「🖼️ 图像」和「🎬 视频文件」：以视频文件为准，图像仅原样透传"
         ret = self._adopt_existing(ctx["src_path"], ctx["prefix"], ctx["node_id"], ctx["custom_path"],
                                    ctx["prompt"], ctx["extra_pnginfo"], ctx["save_metadata"],
-                                   want_ext=ctx["ext"], extra_note=提示, stage_dir=ctx.get("stage_dir", ""))
+                                   want_ext=ctx["ext"], extra_note=提示)
         # 透传：图像原样 + 音频原样；视频给刚落盘的成品对象（已换壳、已嵌元数据）
         # —— 给成品而不是上游原件，是因为这一路本来就该代表「本节点产出的片子」
         成品路径 = (ret["ui"].get("painter_output") or [{}])[0].get("src_path", "")
-        # 三采 / 超分这一路没有现成图像张量，从刚落盘的成品里只解最后一帧
-        self._保存末帧截图(ctx, 成品路径)
         ret["result"] = ret["result"] + (ctx.get("images_out") if ctx.get("images_out") is not None else ctx["images"],
                                          self._包视频对象(成品路径), ctx["audio"])
         self._响提示音(ctx["提示音"])
@@ -2520,11 +2229,9 @@ class banzhangVideoCombine:
             self._编码视频回退(ctx)
 
         detail_report = self._出片报告(ctx)
-        # 一采 / 二采 / 修脸这一路现成就有图像张量，直接取最后一张，不再解码视频
-        self._保存末帧截图(ctx, ctx["file_path"],
-                           ctx.get("images_out") if ctx.get("images_out") is not None else ctx["images"])
         self._响提示音(ctx["提示音"])
         _declare = _declare_film_identity(ctx["prompt"], ctx["node_id"])
+        _try_live_collect_stage(_declare, ctx["file_path"], ctx["prompt"], ctx["node_id"])
         return {
             "ui": {
                 "painter_output": [dict(
@@ -2544,17 +2251,16 @@ class banzhangVideoCombine:
         """编码前的一切准备：目标目录、唯一文件名、进度条、动图首帧元数据、
         音频 PCM 与截断、容器元数据、磁盘预检。"""
         custom_path = ctx["custom_path"]
-        has_custom = bool(custom_path and custom_path.strip())
-        # 自定义路径生效时为唯一保存位置；否则落 output/<阶段子目录>/（预览走 /view 的 subfolder）
-        ctx["save_dir"] = self._解析保存目录(custom_path, ctx.get("stage_dir", ""))
+        # 自定义路径生效时为唯一保存位置，output 不再留文件（预览走 /banzhang_api/video_file）
+        ctx["save_dir"] = self._解析保存目录(custom_path)
         ctx["abs_path"] = ""      # 先占位，拿到 file_path 再填
 
         ctx["save_prefix"] = f"{_safe_name(ctx['prefix']) or '班长作品'}_N{_safe_name(ctx['node_id'])}"
         ctx["file_name"], ctx["file_path"], ctx["file_no"] = self._next_path(
             ctx["save_dir"], ctx["save_prefix"], ctx["ext"])
-        if has_custom:
+        if custom_path and custom_path.strip():
             ctx["abs_path"] = ctx["file_path"]
-        ctx["sub_dir"] = _保存子目录(custom_path, ctx.get("stage_dir", ""))
+        ctx["sub_dir"] = ""
         ctx["pbar"] = ProgressBar(ctx["n_frames"]) if ProgressBar else None
 
         self._存动图首帧元数据(ctx)
@@ -2635,6 +2341,9 @@ class banzhangVideoCombine:
             preview = {"filename": ctx["file_name"], "subfolder": ctx["sub_dir"], "type": "output",
                        "abs_path": ctx["abs_path"], "src_path": ctx["file_path"],
                        "fps": float(ctx["out_fps"]), "frame_count": ctx["n_frames"]}
+            elapsed = _当前任务累计耗时()
+            if elapsed:
+                preview["bz_et_cumulative_time"] = elapsed
             ctx["embed_meta"]["workflow"] = _video_workflow_json(
                 ctx["extra_pnginfo"]["workflow"], ctx["node_id"], preview)
 
