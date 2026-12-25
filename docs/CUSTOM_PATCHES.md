@@ -5,8 +5,8 @@
 ## 状态
 
 - 分支：`custom`；上游：`upstream/main`
-- 当前 HEAD：`c52d47e`（Merge branch 'main' into custom）；已合并上游 `main` 到 **v2.2.8**
-- 本地差异：5 个代码文件（相对 `main`）；`custom` 领先 23 提交、`main` 独有 0。合并后又把 5 项 custom 独有功能回灌，这批改动尚在工作区、**未提交、未推送**。
+- 当前 HEAD：`87bb3c0`（回灌 5 项 custom 独有功能 + 三采目录修复）；合并基线 `c52d47e`（Merge branch 'main' into custom），已合并上游 `main` 到 **v2.2.8**
+- 本地差异：5 个代码文件（相对 `main`）；`custom` 领先 23 提交、`main` 独有 0。回灌改动已提交（`87bb3c0`），**尚未推送远端**。
 
 ## 差异文件与保留点
 
@@ -81,17 +81,19 @@ git commit --no-edit
 | 1 | 预设跨节点 / 跨标签页全局同步 | `js/csglide_desk.js` | 全局常量与 `read/writeGlobalPresets`、`presetSource/pushGlobalPresets/applyGlobalPresets`、事件挂载与销毁摘除 |
 | 2 | 预设 ✎ 就地改名 | `js/csglide_desk.js` | `renamePreset` + 胶囊 ✎/右键入口，`presetNames[raw]` 只改显示名；CSS `.edit` / `input.rn` |
 | 3 | 出片末帧截图 | `nodes/banzhang_video_tools.py` | `_保存末帧截图`，成品直采与编码两条出片链路接入；优先图像张量末帧，否则 PyAV/ffmpeg 解码 |
-| 4 | 阶段子目录 + 前缀跟随工程名 | `nodes/banzhang_video_tools.py` | `_阶段子目录` / `_上游类型集合` / `_解析文件前缀`，`stage_dir` / `prefix` 透传到保存链路 |
+| 4 | 阶段子目录 + 前缀跟随工程名 | `nodes/banzhang_video_tools.py` | `_阶段子目录` / `_上游类型集合` / `_解析文件前缀`，`stage_dir` / `prefix` 透传到保存链路；`_阶段子目录` 按 `bz_stage` s1/s2/s3 映射一采/二采/三采，RelayVSR 已归 s3、排除出超分兜底 |
 | 5 | 老工程文案兜底 | `js/bz_project_sync.js` | `legacySegs` / `prompt_global` / 空 `presets` 兜底 + `_emptyFallback` 标记 |
 
 **校验**：全仓 293 个 `.py` AST 解析 0 错误；`csglide_desk.js`、`bz_project_sync.js` 通过 `node --check`；无残留冲突标记；移植符号定义与调用一致，未移植的 `_整理相对保存路径` / `_保存子目录` / `sameAsDefaultPresets` 零悬空引用。
 
-**状态**：以上回灌改动仍在工作区，**未提交、未推送**；`custom` 领先 `main` 23 提交、`main` 独有 0。
+**三采目录修复（2026-12-25，含在 `87bb3c0`）**：旧 `_阶段子目录` 只认已退役失效的 `bz_variant=="final"` 和 `bz_stage=="s2"`，漏判 `s3`，三采成品兜底落进「一采」。重写为按 `bz_stage` s1/s2/s3 显式映射；身份判不出时再用上游纯超分节点（RTX SuperResolution / FlashVSR）兜底落「超分」；RelayVSR 已归 s3，刻意排除出超分标记，避免三采被抢进超分目录。
+
+**状态**：以上回灌 + 三采目录修复已提交（`87bb3c0`），**尚未推送远端**；`custom` 领先 `main` 23 提交、`main` 独有 0。
 
 ## 提交索引
 
-`ef124d0` 配套工作流 · `ec8b50c`/`d70eebd` 出片路径与前缀 · `4442311` 预设 ✎ 改名 · `6c136bf` 历史工程词 · `70255c5` 合并上游 · `f0f1f48` 预设全局同步 · `3e7cca7` 出片末帧截图（2026-12-01） · `c52d47e` 合并 main v2.2.8（2026-12-25）
+`ef124d0` 配套工作流 · `ec8b50c`/`d70eebd` 出片路径与前缀 · `4442311` 预设 ✎ 改名 · `6c136bf` 历史工程词 · `70255c5` 合并上游 · `f0f1f48` 预设全局同步 · `3e7cca7` 出片末帧截图（2026-12-01） · `c52d47e` 合并 main v2.2.8（2026-12-25） · `87bb3c0` 5 项回灌 + 三采目录修复（2026-12-25，未推送）
 
-2026-12-25 的 5 项回灌（末帧截图 / 阶段目录 / 前缀跟随 / 预设全局同步 / ✎ 改名 / 老工程兜底）当前为工作区改动，尚未提交；提交后再补对应 hash。
+2026-12-25 的 5 项回灌（末帧截图 / 阶段目录 / 前缀跟随 / 预设全局同步 / ✎ 改名 / 老工程兜底）与三采目录修复已落在 `87bb3c0`，尚未推送远端。
 
 局限：全局预设用 localStorage，仅同源浏览器共享；跨机器/跨浏览器尚未覆盖。
