@@ -267,6 +267,18 @@ const CSS = `
   color: var(--bzd-dim); font-size: 10px;
 }
 .bzdesk-preset .x:hover { color: var(--bzd-bad-txt); }
+/* ✎ 改名：和 ✕ 一样要实心可点区域；就地输入框走段改名那套已验证的事件收口 */
+.bzdesk-preset .edit {
+  flex: none; cursor: pointer; padding: 0 5px; border-radius: 999px;
+  color: var(--bzd-dim); font-size: 10px;
+}
+.bzdesk-preset .edit:hover { color: var(--bzd-accent-txt); }
+.bzdesk-preset input.rn {
+  all: unset; box-sizing: border-box; width: min(210px, 44vw);
+  background: var(--bzd-raise); color: var(--bzd-txt);
+  border: 1px solid var(--bzd-accent-bd); border-radius: 999px;
+  padding: 1px 7px; font-family: inherit; font-size: 11px;
+}
 
 /* ---- 核心创作卡（片子级折叠条 + 本段大画幅编辑器） ---- */
 .bzdesk-card.d-editor-card {
@@ -481,6 +493,44 @@ const DEFAULT_PRESETS = [
   "固定机位，人物从画面左侧入画",
 ];
 
+/* ---- 预设全局同步 ----------------------------------------------------
+   预设是「个人常用短语」，不该跟着工程 / 工作流副本各存一份。真值放在
+   localStorage（同源同浏览器，跨标签页共享），改动时同时发一个页内事件，
+   让同一张图里的多个文案台立刻跟上。工程库 / desk_data 里那份 presets
+   继续照写（老路径与换机器仍可读），但启动时一律以全局那份为准。 */
+const BZ_PRESET_KEY = "bz_desk_presets_v1";
+const BZ_PRESET_EVENT = "bz:desk-presets-change";
+/* 同一浏览器多标签页会各自加载本模块，storage 事件没有来源标记；
+   页内广播要能区分「本节点刚写的」和「别的节点写的」，所以带上页面实例 id。 */
+const BZ_PRESET_PAGE_ID = Math.random().toString(36).slice(2) + "-" + String(Date.now());
+
+function readGlobalPresets() {
+  try {
+    const raw = localStorage.getItem(BZ_PRESET_KEY);
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    if (!v || !Array.isArray(v.presets)) return null;
+    return {
+      presets: v.presets.filter((p) => typeof p === "string" || typeof p === "number").map(String),
+      presetNames: (v.presetNames && typeof v.presetNames === "object" && !Array.isArray(v.presetNames))
+        ? v.presetNames : {},
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeGlobalPresets(presets, presetNames, source) {
+  const payload = {
+    presets: (presets || []).filter((p) => typeof p === "string" || typeof p === "number").map(String),
+    presetNames: (presetNames && typeof presetNames === "object" && !Array.isArray(presetNames))
+      ? JSON.parse(JSON.stringify(presetNames)) : {},
+  };
+  try { localStorage.setItem(BZ_PRESET_KEY, JSON.stringify(payload)); } catch (_) {}
+  window.dispatchEvent(new CustomEvent(BZ_PRESET_EVENT, { detail: Object.assign({}, payload, { source }) }));
+  return payload;
+}
+
 function blankState() {
   return {
     chain: { name: "", clip: "", shot: "" },
@@ -488,6 +538,7 @@ function blankState() {
     segs: {},              // { 段身份: 本段提示词 }
     alias: false,          // 别名模式：名字直接当引用（关 = 只认 @图片N 写法）
     presets: DEFAULT_PRESETS.slice(),
+    presetNames: {},       // 预设显示名映射：原文 raw → 自定义显示名（改名不改插入原文）
     // 提示词改写：编码前用接入的编码器整段重写；系统提示词留空走内置默认
     // （内置那段专门钉住 <d> 台词 / [镜N] / 音效行 / @引用，别删）。
     rewrite_system: "",
@@ -1564,34 +1615,102 @@ app.registerExtension({
         ed.focus();
       }
 
+      /** 预设胶囊就地改名：把 .lbl 临时换成 input，回车/失焦提交，Esc 取消。
+          只改显示名（presetNames 映射），点胶囊插入的提示词原文 raw 不变。
+          不用 window.prompt —— ComfyUI 画布会吞 contextmenu、内嵌 WebView
+          可能屏蔽原生弹窗，用户点了没反应；就地输入框在段改名上已验证可用。 */
+      function renamePreset(b, raw, t) {
+        const d = document.createElement("input");
+        d.type = "text";
+        d.className = "rn";
+        d.value = (st.presetNames && st.presetNames[raw]) || raw;
+        d.title = "回车 / 点别处保存，Esc 取消；留空恢复原文";
+        /* 画布把整个 dom-widget 包裹层设了 pointer-events:none，靠 .bzdesk
+           的 auto 才收到事件；input 上把 pointer/键盘都拦住，别让 litegraph
+           把它当画布快捷键（例如按 Backspace 删节点）。 */
+        d.addEventListener("pointerdown", (e) => e.stopPropagation());
+        d.addEventListener("mousedown", (e) => e.stopPropagation());
+        d.addEventListener("click", (e) => e.stopPropagation());
+        let done = false;
+        const finish = (save) => {
+          if (done) return;
+          done = true;
+          if (save) {
+            const nm = d.value.trim();
+            if (!st.presetNames) st.presetNames = {};
+            if (nm && nm !== raw) st.presetNames[raw] = nm;
+            else delete st.presetNames[raw];
+            commit();
+            pushGlobalPresets();
+          }
+          /* 无论存/取消都重画一次：既有名字要变成新 .lbl，取消也要把
+             input 换回去，不能让输入框一直留在胶囊里。 */
+          renderPresets();
+        };
+        d.addEventListener("keydown", (e) => {
+          e.stopPropagation();
+          if (e.key === "Enter") { e.preventDefault(); finish(true); }
+          else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+        });
+        d.addEventListener("blur", () => finish(true));
+        t.replaceWith(d);
+        d.focus();
+        d.select();
+      }
+
       function renderPresets() {
         el.presets.replaceChildren();
         (st.presets || []).forEach((p, i) => {
+          const raw = String(p);
+          const named = (st.presetNames && st.presetNames[raw]) || raw;
           const b = document.createElement("button");
           b.type = "button";
           b.className = "bzdesk-preset";
-          b.title = "追加到本段末尾";
+          b.title = "点击追加到本段末尾 · ✎ 改名\n原文：" + raw;
           const t = document.createElement("span");
           t.className = "lbl";
-          t.textContent = p;
+          t.textContent = named;
+          const ed = document.createElement("span");
+          ed.className = "edit";
+          ed.textContent = "✎";
+          ed.title = "改这条预设的显示名（插入的原文不变）";
+          /* 删除/改名都绑 pointerdown：一点就生效、按钮随即移出 DOM，
+             松开鼠标时 click 落不到胶囊上 —— 不会误把预设插进本段。 */
+          ed.addEventListener("pointerdown", (e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            renamePreset(b, raw, t);
+          });
           const x = document.createElement("span");
           x.className = "x";
           x.textContent = "✕";
           x.title = "删掉这条预设";
-          /* 删除绑在 pointerdown：一点就删、✕ 随即移出 DOM，松开鼠标时
-             click 落不到胶囊上 —— 不会出现「点删除反而把预设插进本段」。 */
           x.addEventListener("pointerdown", (e) => {
             e.stopPropagation();
             e.preventDefault();
             st.presets.splice(i, 1);
+            if (st.presetNames) delete st.presetNames[raw];
             renderPresets();
             commit();
+            pushGlobalPresets();
           });
-          b.append(t, x);
-          b.addEventListener("click", () => {
+          b.append(t, ed, x);
+          /* 右键也保留为改名入口（能收到就走同一套就地输入，不再用
+             window.prompt）；✕/✎ 上的右键不拦，交给对应按钮自身处理。 */
+          b.addEventListener("contextmenu", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.target && e.target.closest && e.target.closest(".x, .edit")) return;
+            if (b.querySelector("input.rn")) return;
+            renamePreset(b, raw, t);
+          });
+          b.addEventListener("click", (e) => {
+            /* ✎/✕/改名输入框都在胶囊内部，它们的 click 会冒泡到这里 ——
+               不拦就会「点改名反而把预设插进本段」。 */
+            if (e.target && e.target.closest && e.target.closest(".edit, .x, input.rn")) return;
             /* 追加到本段末尾（不是光标处）；setText 不触发 onChange，手动收口 */
             const cur = edSeg.getText();
-            const next = (cur ? cur.replace(/\s*$/, "") + "\n" : "") + p;
+            const next = (cur ? cur.replace(/\s*$/, "") + "\n" : "") + raw;
             setSegText(next, next.length);
             onSegChange(next);
           });
@@ -1605,6 +1724,36 @@ app.registerExtension({
         }
         el.presetToggle.textContent = `预设 ${(st.presets || []).length} ${presetsOpen ? "▴" : "▾"}`;
       }
+
+      /* ---- 预设全局同步（节点实例侧） ---- */
+      const presetSource = () => BZ_PRESET_PAGE_ID + ":" + String(node.id || "?");
+      const pushGlobalPresets = () => writeGlobalPresets(st.presets, st.presetNames, presetSource());
+      /* 收到别的节点 / 别的标签页改了预设：只更新本节点的内存与 widget，
+         不调用 commit（那会发段词广播、造成无谓回声）；直接走防抖落库，让
+         本工程的 desk 存档也跟上，换机器打开时至少不会退回旧预设。 */
+      const applyGlobalPresets = (g, fromOutside) => {
+        if (!g || !Array.isArray(g.presets)) return;
+        st.presets = g.presets.map((p) => String(p));
+        st.presetNames = (g.presetNames && typeof g.presetNames === "object" && !Array.isArray(g.presetNames))
+          ? JSON.parse(JSON.stringify(g.presetNames)) : {};
+        if (dataWidget) dataWidget.value = JSON.stringify(st);
+        renderPresets();
+        if (fromOutside) {
+          node.setDirtyCanvas?.(true, true);
+          scheduleDeskSave();
+        }
+      };
+      const onPresetEvent = (ev) => {
+        const d = ev && ev.detail;
+        if (!d || d.source === presetSource()) return;   // 自己刚写的，跳过
+        applyGlobalPresets(d, true);
+      };
+      const onPresetStorage = (ev) => {
+        if (!ev || ev.key !== BZ_PRESET_KEY || !ev.newValue) return;
+        try { applyGlobalPresets(JSON.parse(ev.newValue), true); } catch (_) {}
+      };
+      window.addEventListener(BZ_PRESET_EVENT, onPresetEvent);
+      window.addEventListener("storage", onPresetStorage);
 
       /* ---- 提示词检查（签名去重 + 吸底 >_ 状态胶囊同步） ---- */
       let lastCheckSig = "";
@@ -1682,8 +1831,10 @@ app.registerExtension({
               "片=" + (cp.name || ""), "原有段词 " + Object.keys(st.segs || {}).length + " 段");
             lastGen = gen;
             const keepPresets = st.presets;
+            const keepPresetNames = st.presetNames;
             st = blankState();
             st.presets = keepPresets;
+            st.presetNames = keepPresetNames;
             paintRewrite();
             curKey = "";
             edSegKey = "";
@@ -1944,6 +2095,7 @@ app.registerExtension({
         if (!st.presets.includes(t)) st.presets.push(t);
         renderPresets();
         commit();
+        pushGlobalPresets();
       });
 
       /* 联动零轮询（20261012 方案B）：
@@ -1990,8 +2142,10 @@ app.registerExtension({
         if (d.reason === "project" && d.name) {
           /* 新建工程（数据层隔离，即使节点折叠也必须清零）：无条件同步片名与工程身份，清掉上个工程旧段词。 */
           const keepPresets = st.presets;
+          const keepPresetNames = st.presetNames;
           st = blankState();
           st.presets = keepPresets;
+          st.presetNames = keepPresetNames;
           st.chain.name = String(d.name);
           st.project_key = nextProjKey;
           if (typeof d.gen === "number" && d.gen > 0) lastGen = d.gen;
@@ -2016,8 +2170,10 @@ app.registerExtension({
           if (nextProjKey && st.project_key && !sameProjectKey(st.project_key, nextProjKey)) {
             console.warn("[隔离] 切工程检测到未灌库旧文案残留，强制归零:", st.project_key, "→", nextProjKey);
             const keepPresets = st.presets;
+            const keepPresetNames = st.presetNames;
             st = blankState();
             st.presets = keepPresets;
+            st.presetNames = keepPresetNames;
             st.chain.name = String(d.name || cp.name || "");
             curKey = ""; edSegKey = ""; reconciledKey = ""; edReady = false; edSegDirty = false;
             edGlobal.setText(""); updateGlobalPreview(); setGlobalOpen(false); setSegText("", null, "");
@@ -2031,8 +2187,10 @@ app.registerExtension({
           if (nextProjKey && st.project_key && !sameProjectKey(st.project_key, nextProjKey)) {
             console.warn("[隔离] 文案台检测到工程身份变化，自动清空旧工程残留:", st.project_key, "→", nextProjKey);
             const keepPresets = st.presets;
+            const keepPresetNames = st.presetNames;
             st = blankState();
             st.presets = keepPresets;
+            st.presetNames = keepPresetNames;
             st.chain.name = String(d.name || cp.name || "");
             st.project_key = nextProjKey;
             curKey = ""; edSegKey = ""; reconciledKey = ""; edReady = false; edSegDirty = false;
@@ -2215,6 +2373,11 @@ app.registerExtension({
         destroyed = true;
         if (offStore) { try { offStore(); } catch (_) {} offStore = null; }
         try { offCast(); offRack(); } catch (_) {}
+        /* 摘掉预设全局同步监听，避免节点销毁后残留 window 回调 */
+        try {
+          window.removeEventListener(BZ_PRESET_EVENT, onPresetEvent);
+          window.removeEventListener("storage", onPresetStorage);
+        } catch (_) {}
         /* 停掉全部定时器，避免节点销毁后残留回调 */
         if (deskSaveTimer) { clearTimeout(deskSaveTimer); deskSaveTimer = 0; }
         if (auxPaintTimer) { clearTimeout(auxPaintTimer); auxPaintTimer = 0; }
@@ -2293,7 +2456,19 @@ app.registerExtension({
         if (!desk || typeof desk !== "object") return false;
         const incoming = JSON.parse(JSON.stringify(desk));
         const chain = Object.assign({}, st.chain || {}, incoming.chain || {});
-        st = Object.assign(blankState(), incoming, { chain });
+        /* 改名映射跟着预设一起留：只留 presets 不留 presetNames 的话，
+           新建整片后自定义名字会悄悄退回原文。_emptyFallback 表示这份是
+           老工程无档案兜底出来的空壳，此时沿用本节点现有预设，不被空壳覆盖。 */
+        const keepPresets = incoming._emptyFallback ? (st.presets || []) : incoming.presets;
+        const keepNames = incoming._emptyFallback ? (st.presetNames || {}) : incoming.presetNames;
+        st = Object.assign(blankState(), incoming, { chain, presets: keepPresets, presetNames: keepNames || {} });
+        /* 启动时一律以全局那份预设为准：本地存档可能是旧机器/旧版本，
+           localStorage 才是当前浏览器里的个人常用短语。 */
+        const gp = readGlobalPresets();
+        if (gp) {
+          st.presets = gp.presets.slice();
+          st.presetNames = Object.assign({}, gp.presetNames);
+        }
         const _hdKey = projectKeyOf(castProject(node));
         if (_hdKey) st.project_key = _hdKey;
         paintRewrite();

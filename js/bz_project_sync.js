@@ -529,12 +529,41 @@ async function applyProjectBundle(castNode, name, data, opts) {
   const rn = await waitRack(castNode, waitMs);
   if (rn) hydrateRackNode(rn, racks, data.current || "");
 
-  /* 文案台：有档案就灌回；目标工程尚无文案记录时一律灌空包归零，
-     禁止传 null 导致旧工程 global/segs 留在内存并被后续 project_switch 洗白。 */
+  /* 文案台：历史工程的词有两套存法，这里统一归一成一份完整 desk 再灌：
+       ① 新档：desk.segs / segment_bindings.desk_text；
+       ② 老档（批量生成的片子）：词只在 clips[].prompt_seg（shots.meta_json），
+          desk 档可能压根不存在，或 segs 是空串。归档优先，空串与缺失才用
+          prompt_seg 兜底；prompt_global 同理兜 global。无档案时灌空包归零，
+          禁止传 null 导致旧工程 global/segs 留在内存并被后续 project_switch 洗白。 */
   const dn = await waitDesk(castNode, waitMs);
   if (dn) {
-    const emptyDesk = { chain: {}, global: "", segs: {}, alias: false, presets: [] };
-    hydrateDeskNode(dn, data.desk || emptyDesk);
+    const legacySegs = {};
+    clips.forEach((c) => {
+      if (!c || !c.id) return;
+      const t = c.prompt_seg || (c.state && c.state.prompt_seg);
+      if (typeof t === "string" && t) legacySegs[String(c.id)] = t;
+    });
+    const archived = (data.desk && typeof data.desk === "object") ? data.desk : {};
+    const segs = Object.assign({}, legacySegs, archived.segs || {});
+    Object.keys(legacySegs).forEach((cid) => {
+      if (!segs[cid]) segs[cid] = legacySegs[cid];
+    });
+    const curShot = p.shots[p.idx] || {};
+    const desk = Object.assign({}, archived, {
+      chain: {
+        name: name,
+        clip: String(curShot.clip || data.current || ""),
+        shot: String(curShot.id || ""),
+      },
+      global: archived.global || String(data.prompt_global || ""),
+      segs: segs,
+      alias: archived.alias === true,
+      presets: archived.presets || [],
+    });
+    /* 标记「没有 desk 档案、这份是兜底」：文案台据此沿用当前个人预设短语，
+       免得切到老工程后连预设胶囊整排消失。 */
+    if (!data.desk) desk._emptyFallback = true;
+    hydrateDeskNode(dn, desk);
   }
 
   /* 音轨：与 racks / desk 同一次整包、同一个库，直接灌给音频轴。

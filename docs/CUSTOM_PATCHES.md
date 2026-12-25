@@ -5,17 +5,18 @@
 ## 状态
 
 - 分支：`custom`；上游：`upstream/main`
-- 当前 HEAD：`3e7cca7`（末帧截图魔改）；已合并上游到 `729ccc2`（v2.1.3）
-- 本地差异：4 个文件（末帧截图开关已并入 `nodes/banzhang_video_tools.py`，见下方专节）
+- 当前 HEAD：`c52d47e`（Merge branch 'main' into custom）；已合并上游 `main` 到 **v2.2.8**
+- 本地差异：5 个代码文件（相对 `main`）；`custom` 领先 23 提交、`main` 独有 0。合并后又把 5 项 custom 独有功能回灌，这批改动尚在工作区、**未提交、未推送**。
 
 ## 差异文件与保留点
 
 | 文件 | 必须保留 | 冲突处理 |
 |---|---|---|
-| `js/bz_project_sync.js` | `applyProjectBundle()` 里从 `clips[].prompt_seg` 收集 `legacySegs` 兜底，以及 `desk._emptyFallback` 标记 | 保留本地注释和下方 body；调用必须用上游新签名 `waitDesk(castNode, waitMs)`。写回 `waitDesk(waitMs)` 会让兜底失效 |
-| `js/csglide_desk.js` | ① `presetNames` + ✎ 就地改名；② `_emptyFallback` 保留预设、`lastGen = cp.gen`、hydrate 后立即 `setSegText`；③ 全局预设（`localStorage["bz_desk_presets_v1"]` + `bz:desk-presets-change` / `storage` 事件） | 上游已用 `segEditVersion`/`edSegDirty` 替代 `deskHydrateUntil`，不要恢复旧变量；三层本地改动都要在；不要让工程库里的旧 presets 回灌全局 |
-| `nodes/banzhang_video_tools.py` | output 是唯一根目录；默认 `output/<一采｜二采｜三采｜超分>/`；`🏷️ 文件前缀` 默认跟随工程名；`📂 自定义保存路径` 只能是 output 下的相对路径，绝对路径报错；末尾新增 `🖼️ 同时保存末帧截图` 开关及 `_视频末帧数组` / `_保存末帧截图` | 接受上游对元数据/编码等非路径修复，再把本地路径语义套回去；不要回退成绝对路径或固定前缀；新控件必须保持在 INPUT_TYPES 最后一位，旧工作流按位置回填 widgets_values |
-| `workflows/minimax h3-三采.json` | 本地配套工作流 | 只动一行，冲突以本地为准 |
+| `nodes/banzhang_video_tools.py` | ① 出片末帧截图：`🖼️ 同时保存末帧截图` 开关 + `_视频末帧数组` / `_保存末帧截图`；② 默认 `output/<一采｜二采｜三采｜超分>/` 阶段子目录（`_阶段子目录` / `_上游类型集合`）；③ `🏷️ 文件前缀` 默认跟随工程名（`_解析文件前缀`）；④ 留空 → `output/<阶段子目录>`，手填必须是**完整绝对路径**，相对路径报中文错 | 接受上游对元数据/编码等非路径修复，再把本地路径语义套回去；阶段目录/前缀/末帧截图函数与控件要一起留；`🖼️ 同时保存末帧截图` 必须排在 `INPUT_TYPES` 最后，插到中间会让旧工作流控件值错位。本次**未**移植旧版「相对路径归一到 output 下、绝对路径报错」那套（`_整理相对保存路径` / `_保存子目录`），与 main 绝对路径口径保持一致，不要再加回 |
+| `js/csglide_desk.js` | ① 预设全局同步：`readGlobalPresets` / `writeGlobalPresets`、`BZ_PRESET_KEY/EVENT/PAGE_ID`，`localStorage["bz_desk_presets_v1"]` + `bz:desk-presets-change` / `storage` 事件；② `presetNames` + ✎ 就地改名（`renamePreset`）；③ 4 处清场点与 hydrate 都保留 `presetNames`；`_emptyFallback` 时沿用当前个人预设 | 上游已用 `segEditVersion` / `edSegDirty` 替代 `deskHydrateUntil`，不要恢复旧变量；节点 `onRemoved` 里要摘除 `BZ_PRESET_EVENT` / `storage` 两个监听；不要让工程库里的旧 presets 回灌覆盖全局 |
+| `js/bz_project_sync.js` | `applyProjectBundle()` 里从 `clips[].prompt_seg` 收集 `legacySegs` 兜底、`prompt_global` 兜 global、`presets` 补空数组，以及 `desk._emptyFallback` 标记 | 保留本地注释和下方 body；调用必须用上游新签名 `waitDesk(castNode, waitMs)`，写回 `waitDesk(waitMs)` 会让兜底失效 |
+| `csglide_chain.py` | ① 插帧/超分高帧率片与累积片的帧倍率归一回时间轴判定；② 历史列表 SQLite 只读缓存（新 DB / 老 JSON 工程走同一公共加载函数） | 接受上游链路上的其它修复；倍率归一与历史缓存两段本地逻辑不要被整文件取 main 覆盖 |
+| `js/csglide_cast_review.js` | 整片推送时 `🏷️ 文件前缀` 由本次提交显式补写（跟随工程名，尊重手填）；非「跟随工程名」的手填前缀原样保留 | 前缀补写挂在 `collect_stage_live` 取到结果之后；核对后端该接口存在，别留悬空调用 |
 
 ## 不要回退的上游改动
 
@@ -55,7 +56,8 @@ git commit --no-edit
 
 - 切历史工程后文案台显示该工程的词，不是空白或上一部片子的词。
 - 预设增/删/改名后，同图其它文案台和其它标签页立即同步；刷新后不被工程库旧预设盖回。
-- 出片默认落 `output/<阶段子目录>/`，前缀跟随工程名；手填相对路径落在 output 下，绝对路径报中文错。
+- 出片默认落 `output/<阶段子目录>/`，前缀跟随工程名；手填必须是完整绝对路径，填相对路径会报中文错。
+- 出片后同主文件名末帧 PNG 出现在 `output/<阶段>/`，拖回画布能还原布局与提示词；截图失败只告警、视频照常。
 - 拖入视频还原正常。
 
 ## 2026-12-01 出片末帧截图（原生，不再接截图节点）
@@ -70,8 +72,26 @@ git commit --no-edit
 
 **验收**：用 ComfyUI 自带 Python 跑 `python -m py_compile nodes/banzhang_video_tools.py`；工作流出片后检查 `output/<阶段>/` 下同主文件名 PNG 是否出现，拖回画布能否还原布局与提示词。截图失败只告警，视频照常出片。
 
+## 2026-12-25 合并 main v2.2.8 与 5 项回灌
+
+**背景**：把远端 `main`（v2.2.8）合并进 `custom`，合并提交 `c52d47e`。冲突集中在 `js/csglide_desk.js`、`js/bz_project_sync.js`、`nodes/banzhang_video_tools.py` 三处；解冲突时先整文件采用上游 main，再把下列 5 项 custom 独有功能按 main 的卡片式新结构（`bzdesk-body` / `d-asset-card` / `d-editor-card` / `d-rw-card`）重新挂回。上游已修复的功能不重复处理。
+
+| # | 回灌功能 | 归属文件 | 落点 |
+|---|---|---|---|
+| 1 | 预设跨节点 / 跨标签页全局同步 | `js/csglide_desk.js` | 全局常量与 `read/writeGlobalPresets`、`presetSource/pushGlobalPresets/applyGlobalPresets`、事件挂载与销毁摘除 |
+| 2 | 预设 ✎ 就地改名 | `js/csglide_desk.js` | `renamePreset` + 胶囊 ✎/右键入口，`presetNames[raw]` 只改显示名；CSS `.edit` / `input.rn` |
+| 3 | 出片末帧截图 | `nodes/banzhang_video_tools.py` | `_保存末帧截图`，成品直采与编码两条出片链路接入；优先图像张量末帧，否则 PyAV/ffmpeg 解码 |
+| 4 | 阶段子目录 + 前缀跟随工程名 | `nodes/banzhang_video_tools.py` | `_阶段子目录` / `_上游类型集合` / `_解析文件前缀`，`stage_dir` / `prefix` 透传到保存链路 |
+| 5 | 老工程文案兜底 | `js/bz_project_sync.js` | `legacySegs` / `prompt_global` / 空 `presets` 兜底 + `_emptyFallback` 标记 |
+
+**校验**：全仓 293 个 `.py` AST 解析 0 错误；`csglide_desk.js`、`bz_project_sync.js` 通过 `node --check`；无残留冲突标记；移植符号定义与调用一致，未移植的 `_整理相对保存路径` / `_保存子目录` / `sameAsDefaultPresets` 零悬空引用。
+
+**状态**：以上回灌改动仍在工作区，**未提交、未推送**；`custom` 领先 `main` 23 提交、`main` 独有 0。
+
 ## 提交索引
 
-`ef124d0` 配套工作流 · `ec8b50c`/`d70eebd` 出片路径与前缀 · `4442311` 预设 ✎ 改名 · `6c136bf` 历史工程词 · `70255c5` 合并上游 · `f0f1f48` 预设全局同步 · `3e7cca7` 出片末帧截图（2026-12-01）
+`ef124d0` 配套工作流 · `ec8b50c`/`d70eebd` 出片路径与前缀 · `4442311` 预设 ✎ 改名 · `6c136bf` 历史工程词 · `70255c5` 合并上游 · `f0f1f48` 预设全局同步 · `3e7cca7` 出片末帧截图（2026-12-01） · `c52d47e` 合并 main v2.2.8（2026-12-25）
+
+2026-12-25 的 5 项回灌（末帧截图 / 阶段目录 / 前缀跟随 / 预设全局同步 / ✎ 改名 / 老工程兜底）当前为工作区改动，尚未提交；提交后再补对应 hash。
 
 局限：全局预设用 localStorage，仅同源浏览器共享；跨机器/跨浏览器尚未覆盖。
