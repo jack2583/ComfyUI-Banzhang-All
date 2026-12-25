@@ -25,6 +25,7 @@ import shutil
 import fractions
 import mimetypes
 from collections import OrderedDict
+from datetime import date
 
 try:
     import av  # PyAV：ffmpeg 库随 Python 包自带，无需系统安装 ffmpeg
@@ -1136,8 +1137,13 @@ def _safe_name(s):
     名字就和盘上实际的不是同一个，用户照着报告去找文件会找不到。
     """
     t = "".join("-" if (c in '<>:"/\\|?*' or ord(c) < 32) else c for c in str(s))
-    # 40 字上限：前缀后面还要接 _N节点号_0001.mp4，Windows 整条路径只到 260
+    # 40 字上限：前缀后面还要接 _日期_0001.mp4，Windows 整条路径只到 260
     return t.strip().rstrip(". ")[:40].rstrip(". ")
+
+
+def _日期串():
+    """文件名日期段：出片当天，YYYY-MM-DD（ISO 格式，如 2026-12-25）。"""
+    return date.today().isoformat()
 
 
 def _video_prompt_json(prompt):
@@ -1373,7 +1379,7 @@ def _declare_film_identity(prompt, node_id):
 # 出片默认位置 / 文件前缀（共享 output 根 + 阶段子目录）
 # ==========================================
 # 「📂 自定义保存路径」留空 = 走这里的默认：ComfyUI output 根下按阶段分目录。
-输出子目录 = ("一采", "二采", "三采", "超分")
+输出子目录 = ("video_一采", "video_二采", "video_三采", "video_超分")
 前缀跟随工程名 = "跟随工程名"
 
 
@@ -1403,18 +1409,18 @@ def _上游类型集合(prompt, node_id, max_hop=12):
     return found
 
 
-# 纯像素域超分增强节点（非三采 latent 链）：落「超分」目录。
+# 纯像素域超分增强节点（非三采 latent 链）：落「video_超分」目录。
 # 注意 RelayVSR 已被 _declare_film_identity 归到 s3 三采，不能列入这里，
-# 否则三采成品会被抢进「超分」目录。
+# 否则三采成品会被抢进「video_超分」目录。
 _超分节点标记 = ("SuperResolution", "FlashVSR")
 
 
 def _阶段子目录(prompt, node_id):
-    """默认落盘子目录：超分 / 三采 / 二采 / 一采。
+    """默认落盘子目录：video_超分 / video_三采 / video_二采 / video_一采。
 
     阶段口径与收片端 _declare_film_identity 一致：bz_stage s1/s2/s3 分别落
-    一采 / 二采 / 三采；身份判不出阶段时，上游有纯超分增强节点才落「超分」，
-    其余兜底「一采」。认不出来一律落一采，绝不乱猜二采。
+    video_一采 / video_二采 / video_三采；身份判不出阶段时，上游有纯超分增强节点才落
+    「video_超分」，其余兜底「video_一采」。认不出来一律落一采，绝不乱猜二采。
     """
     try:
         ident = _declare_film_identity(prompt, node_id)
@@ -1422,15 +1428,15 @@ def _阶段子目录(prompt, node_id):
         ident = {}
     stage = str(ident.get("bz_stage") or "")
     if stage == "s3":
-        return "三采"
+        return "video_三采"
     if stage == "s2":
-        return "二采"
+        return "video_二采"
     if stage == "s1":
-        return "一采"
+        return "video_一采"
     # 身份没判出阶段：上游有纯超分增强节点 → 超分；否则兜底一采。
     if any(any(mark in t for mark in _超分节点标记) for t in _上游类型集合(prompt, node_id)):
-        return "超分"
-    return "一采"
+        return "video_超分"
+    return "video_一采"
 
 
 def _解析文件前缀(prefix, prompt, node_id):
@@ -1625,7 +1631,7 @@ class banzhangVideoCombine:
         # 自定义路径生效时为唯一保存位置，output 不再留文件（预览走 /banzhang_api/video_file 接口）
         save_dir = self._解析保存目录(custom_path, stage_dir)
 
-        save_prefix = f"{_safe_name(prefix) or '班长作品'}_N{_safe_name(node_id)}"
+        save_prefix = f"{_safe_name(prefix) or '班长作品'}_{_日期串()}"
 
         # 本分支原来一律沿用源容器，等于把「📼 视频格式」当空气——选 MKV 防损坏、
         # 选 MOV 网页兼容，出来的仍是源 mp4，界面还一声不响。同族容器（mp4/mov/mkv）
@@ -1760,7 +1766,7 @@ class banzhangVideoCombine:
 
         save_dir = self._解析保存目录(custom_path, stage_dir)
 
-        save_prefix = f"{_safe_name(prefix) or '班长作品'}_N{_safe_name(node_id)}"
+        save_prefix = f"{_safe_name(prefix) or '班长作品'}_{_日期串()}"
         n_frames, h, w, c = images.shape
 
         metadata = None
@@ -2229,8 +2235,18 @@ class banzhangVideoCombine:
         """
         raw = str(custom_path or "").strip()
         if not raw:
-            base = self.output_dir
-            return os.path.join(base, subdir) if subdir else base
+            # 留空：output/<阶段子目录>。阶段子目录可能尚不存在（如新出现的「三采」），
+            # 必须在这里一并建好，否则 copy2 / PIL save / ffmpeg 写盘时目录缺失会失败。
+            base = os.path.join(self.output_dir, subdir) if subdir else self.output_dir
+            try:
+                os.makedirs(base, exist_ok=True)
+            except PermissionError as e:
+                raise RuntimeError(
+                    f"📂 没有权限在「{base}」里写文件（{e.strerror or '拒绝访问'}）。"
+                    f"请换一个文件夹（例如 D:\\作品），或用管理员身份启动 ComfyUI") from None
+            except OSError as e:
+                raise RuntimeError(f"📂 无法创建文件夹「{base}」：{e.strerror or e}") from None
+            return base
 
         p = raw
         # 资源管理器「复制文件地址」带双引号；中文输入法下还可能粘成全角引号
@@ -2316,8 +2332,8 @@ class banzhangVideoCombine:
     def _保存末帧截图(self, ctx, video_path, images=None):
         """出片结束后存最后一帧 PNG：路径/主文件名与视频完全一致，元数据带工作流。
 
-        命名直接取 video_path 去掉扩展名 —— 视频叫 xxx_N467_0001.mp4，
-        截图就叫同目录的 xxx_N467_0001.png，编号、阶段子目录、前缀都不再猜。
+        命名直接取 video_path 去掉扩展名 —— 视频叫 xxx_2026-12-25_0001.mp4，
+        截图就叫同目录的 xxx_2026-12-25_0001.png，编号、阶段子目录、前缀都不再猜。
 
         PNG 元数据：prompt = 完整 API 工作流（模型 / 参数 / 提示词都在里面），
         workflow = 完整 UI 工作流（节点坐标、分组、画布视角原样保留），
@@ -2445,7 +2461,7 @@ class banzhangVideoCombine:
         ctx["save_dir"] = self._解析保存目录(custom_path, stage_dir)
         ctx["abs_path"] = ""      # 先占位，拿到 file_path 再填
 
-        ctx["save_prefix"] = f"{_safe_name(ctx['prefix']) or '班长作品'}_N{_safe_name(ctx['node_id'])}"
+        ctx["save_prefix"] = f"{_safe_name(ctx['prefix']) or '班长作品'}_{_日期串()}"
         ctx["file_name"], ctx["file_path"], ctx["file_no"] = self._next_path(
             ctx["save_dir"], ctx["save_prefix"], ctx["ext"])
         if custom_path and custom_path.strip():
